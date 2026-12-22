@@ -16,10 +16,23 @@ The DOS version is the better one (more colours, music on Roland devices); each 
 game files and no code generated from them, and never will: the scripts here make your build from your own file, on
 your own computer.
 
-## Building (Windows 10 or 11, 64-bit)
+## Installing (Windows 10 or 11, 64-bit)
+
+1. Download [`Jungle-Strike-Setup.exe`](../../releases/latest/download/Jungle-Strike-Setup.exe) and start it.
+2. Show it your copy of the game: the image of the CD (`.bin` or `.iso`) or the cartridge image (`.bin`, `.md` or `.gen`). It can also search a folder or a CD for it.
+3. Wait some minutes, then press "Play now". The game is on the desktop and in the Start menu.
+
+No administrator rights and no other programs are needed. The installer contains nothing of the game: it downloads a
+compiler (about 210 MB in all, removed afterwards; 2.5 GB must be free meanwhile), builds the game from your file on your
+computer, and puts it into `%LOCALAPPDATA%\Programs\Jungle Strike 64bit`. Remove it in Windows' settings under Apps.
+
+The installer has no paid signature, so Windows may say that it "protected your PC". The release page gives its SHA-256 for
+checking the download; "More info", "Run anyway" starts it. If you would rather not, build it yourself as below.
+
+## Building it yourself
 
 1. Install [Python](https://www.python.org/downloads/) 3.11 or later, with "Add to PATH".
-2. Download this repository and put your game file into a folder `games` in it, with any file name: the image of the CD (`.bin` or `.iso`) or the cartridge image (unpacked).
+2. Download this repository and put your game file into a folder `games` in it, with any file name: the image of the CD (`.bin` or `.iso`) or the cartridge image (`.bin`, `.md` or `.gen`).
 3. Start `build.cmd`. The first time it downloads a compiler and other parts that it needs (about 200 MB), then it
    recompiles your game.
 4. Start `build\bin\jungle.exe` or `build\bin\jungle-gen.exe` (Genesis). If it does not know yet where your copy of the game is, it asks for the file,
@@ -52,7 +65,8 @@ The game can play its music on a Roland MT-32 or a Roland Sound Canvas, as on a 
   device only (no reverb or chorus), but light. The setting "Sound Canvas by" (F1) chooses between the ROMs and the
   SoundFont; with several `.sf2` files the first by name is used.
 
-Put them into a folder `roms` beside the program (`build\bin\roms`); they are recognised by their contents, any file
+Put them into a folder `roms` beside the program (`%LOCALAPPDATA%\Programs\Jungle Strike 64bit\roms`, or `build\bin\roms` if
+you built it yourself); they are recognised by their contents, any file
 names, in any folder below it. Then choose the device in the game: CONFIGURE GAME OPTIONS, SOUND CARD; the choice is
 used when you go back to the main menu, and the game keeps it. A message tells which synthesizer plays, or that its ROMs
 were not found.
