@@ -1,0 +1,65 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Jungle Strike 64bit",
+  "repo": "Buyukcaglar/jungle-strike",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your copy of Jungle Strike: the image of the DOS CD (.bin or .iso) or the Genesis cartridge image (.bin, .md, .gen or .zip)",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "bin",
+            "iso",
+            "img",
+            "md",
+            "gen",
+            "zip"
+          ]
+        }
+      ]
+    }
+  ],
+  "prepare": {
+    "program": [
+      "Jungle-Strike.exe"
+    ],
+    "args": [
+      "--prepare",
+      "--data",
+      "{data}",
+      "--game",
+      "{input:game}"
+    ],
+    "label": "Building the game from your copy (downloads about 210 MB of build tools, removed afterwards)",
+    "done": [
+      "{data}/game/built.txt"
+    ]
+  },
+  "start": {
+    "program": [
+      "Jungle-Strike.exe"
+    ],
+    "args": [
+      "--data",
+      "{data}",
+      "--game",
+      "{input:game}"
+    ]
+  },
+  "saves": [
+    "{data}/game/jungle.ini",
+    "{data}/game/jungle-saves",
+    "{data}/game/jungle-gen.ini"
+  ],
+  "exit_codes": {
+    "1": "It could not start or was not built completely. Set it up again on the game's page."
+  },
+  "system": {
+    "windows": {
+      "version": "10"
+    }
+  }
+}
