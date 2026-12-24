@@ -24,14 +24,20 @@
 
 #include "common/rom_loader.h"
 #include "emu.h"
+#ifdef __vita__
+#include <psp2/kernel/processmgr.h>
+#include <psp2/kernel/threadmgr.h>
+#include <pthread.h>
+extern "C" void vita_log(const char *fmt, ...);
+#endif
 
 #define TSF_IMPLEMENTATION
 #define TSF_STATIC
 #define TSF_NO_STDIO
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
 #include "tsf.h"
-#pragma clang diagnostic pop
+#pragma GCC diagnostic pop
 
 namespace fs = std::filesystem;
 
@@ -317,8 +323,32 @@ void engine_render(int kind, int16_t *lr, int n)
  * The game posts each byte with the frame it came at; the thread makes the frames up to where the game is, those
  * bytes at their frames, while the game goes on.  The mix takes them LAG frames late, so that both run at once. */
 constexpr unsigned LAG = 2048, RING = 1u << 15;            // 43 ms at 48 kHz
+#ifdef __vita__
+/* std::thread leaves the size of the stack to the system: too small there for mt32emu, whose buffers are on it */
+struct Thread {
+    pthread_t t{};
+    bool on = false;
+    void begin(void (*f)(void *), void *arg)
+    {
+        struct Both { void (*f)(void *); void *arg; };
+        pthread_attr_t a;
+        pthread_attr_init(&a);
+        pthread_attr_setstacksize(&a, 512 * 1024);
+        auto *b = new Both{f, arg};
+        on = !pthread_create(&t, &a, [](void *p) -> void * { const Both b = *(Both *)p; delete (Both *)p; b.f(b.arg); return nullptr; }, b);
+        if (!on) delete b;
+        pthread_attr_destroy(&a);
+    }
+    bool joinable() const { return on; }
+    void join() { pthread_join(t, nullptr); on = false; }
+};
+#else
+struct Thread : std::thread {
+    void begin(void (*f)(void *), void *arg) { std::thread::operator=(std::thread(f, arg)); }
+};
+#endif
 struct Worker {
-    std::thread t;
+    Thread t;
     std::mutex m;
     std::condition_variable wake, made_more;
     std::vector<std::pair<uint64_t, uint8_t>> events;       // (frame, byte), in order
@@ -329,6 +359,10 @@ struct Worker {
 
     void run()
     {
+#ifdef __vita__                                         // the game has the first core
+        sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), SCE_KERNEL_CPU_MASK_USER_1 | SCE_KERNEL_CPU_MASK_USER_2);
+        sceKernelChangeThreadPriority(sceKernelGetThreadId(), 0x10000100 + 10);     // after the drawing: it has 43 ms
+#endif
         std::vector<std::pair<uint64_t, uint8_t>> now;
         std::unique_lock<std::mutex> l(m);
         for (;;) {
@@ -336,6 +370,9 @@ struct Worker {
             wake.wait(l, [&] { return stop || (done < target && done < taken + RING - LAG); });
             if (stop) return;
             uint64_t to = std::min(target, taken + RING - LAG), at = done;
+#ifdef __vita__
+            const uint64_t t0 = sceKernelGetProcessTimeWide(), was = at;
+#endif
             now.swap(events);
             events.clear();
             l.unlock();
@@ -349,6 +386,13 @@ struct Worker {
                     at += n;
                 }
             }
+#ifdef __vita__
+            {   // how much of the processor's time it needs, for the log
+                static uint64_t us, made_;
+                us += sceKernelGetProcessTimeWide() - t0; made_ += to - was;
+                if (made_ >= 5u * (unsigned)out_rate) { vita_log("synthesizer: %u ms for %u ms of sound", (unsigned)(us / 1000), (unsigned)(made_ * 1000 / (unsigned)out_rate)); us = made_ = 0; }
+            }
+#endif
             l.lock();
             events.insert(events.begin(), now.begin() + (ptrdiff_t)e, now.end());   // later than what was asked for
             done = at;
@@ -359,7 +403,8 @@ struct Worker {
     {
         kind = k; target = done = taken = 0; stop = false; events.clear();
         std::fill(ring.begin(), ring.end(), 0);
-        t = std::thread([this] { run(); });
+        t.begin([](void *w) { ((Worker *)w)->run(); }, this);
+        if (!t.joinable()) stop = true;                     // no thread: silence, not a wait without end
     }
     ~Worker() { end(); }
     void end()
@@ -378,6 +423,9 @@ struct Worker {
         for (int i = 0; i < n; i++) {
             const uint64_t f = taken;                       // this frame of the mix is frame f - LAG of the synthesizer
             if (f < LAG) { lr[i * 2] = lr[i * 2 + 1] = 0; taken++; continue; }
+#ifdef __vita__                                         // the game does not wait for it: silence instead
+            if (done <= f - LAG) { lr[i * 2] = lr[i * 2 + 1] = 0; taken++; continue; }
+#endif
             made_more.wait(l, [&] { return done > f - LAG || stop; });
             const unsigned pos = (unsigned)((f - LAG) % RING);
             lr[i * 2] = ring[pos * 2]; lr[i * 2 + 1] = ring[pos * 2 + 1];

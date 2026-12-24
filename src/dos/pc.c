@@ -52,16 +52,26 @@ static void deliver(void)
 /* ---- timer ---- */
 static struct { uint32_t load; uint64_t from; uint16_t latch; bool latched, lo_hi_r, lo_hi_w; uint8_t mode, rw, low; } pit[3];
 static uint64_t irq0;                       /* when the next timer interrupt is due */
-static uint64_t ticks(uint64_t now) { return now * PIT_HZ / PC_HZ; }
+static uint64_t ticks(uint64_t now)         /* now * PIT_HZ / PC_HZ, from the last time asked: without a long division */
+{
+    static uint64_t at, t;
+    static uint32_t rest;
+    uint32_t v;
+    if (now < at || now - at > 2500) { at = now; t = now * PIT_HZ / PC_HZ; rest = (uint32_t)(now * PIT_HZ - t * PC_HZ); return t; }
+    v = (uint32_t)(now - at) * PIT_HZ + rest;
+    at = now; t += v / PC_HZ; rest = v % PC_HZ;
+    return t;
+}
+static uint32_t over(uint64_t t, uint32_t d) { return t >> 32 ? (uint32_t)(t % d) : (uint32_t)t % d; }
 static uint64_t insns(uint64_t t) { return (t * PC_HZ + PIT_HZ - 1) / PIT_HZ; }
 static uint32_t divisor(int n) { return pit[n].load ? pit[n].load : 0x10000; }
 static uint16_t count(int n)
 {
     uint64_t t = ticks(C.now) - pit[n].from;
     uint32_t d = divisor(n);
-    if ((pit[n].mode & 3) == 3) return (uint16_t)(d - (t * 2 % d & ~1u));
+    if ((pit[n].mode & 3) == 3) return (uint16_t)(d - (over(t * 2, d) & ~1u));
     if (pit[n].mode == 0 || pit[n].mode == 1 || pit[n].mode == 4) return (uint16_t)(d - t);
-    return (uint16_t)(d - t % d);
+    return (uint16_t)(d - over(t, d));
 }
 static uint8_t port61;
 static void speaker(void) { snd_speaker(divisor(2), (port61 & 3) == 3 && (pit[2].mode & 3) == 3); }
@@ -113,7 +123,7 @@ static void bios_key(uint8_t sc)            /* int 9 as the BIOS does it */
     static const char lower[] = "\0\0331234567890-=\b\tqwertyuiop[]\r\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ";
     uint8_t bit = sc == 0x2a || sc == 0xaa ? 2 : sc == 0x36 || sc == 0xb6 ? 1 : sc == 0x1d || sc == 0x9d ? 4 : sc == 0x38 || sc == 0xb8 ? 8 : 0;
     uint8_t ch;
-    if (bit) { shifts = (uint8_t)(sc & 0x80 ? shifts & ~bit : shifts | bit); pc_mem[0x417] = shifts; return; }
+    if (bit) { shifts = (uint8_t)(sc & 0x80 ? shifts & ~bit : shifts | bit); pc_mem[0x417] = shifts; x86_wrote(0x417, 1); return; }
     if (sc & 0x80) return;
     ch = sc < sizeof lower ? (uint8_t)lower[sc] : 0;
     if (shifts & 3 && ch >= 'a' && ch <= 'z') ch -= 32;
@@ -135,6 +145,16 @@ void pc_events(void)
     if (!at_blank && blank < n) n = blank;
     C.next = n;
     deliver();
+}
+
+uint64_t pc_quiet(void)
+{
+    uint64_t t = irq0 < blank ? irq0 : blank;
+    const uint64_t s = snd_quiet(), f = vga_quiet();
+    const uint8_t r = irr & (uint8_t)~imr;
+    if (k_in != k_out || (C.ifl && r && !(isr && __builtin_ctz(isr) <= __builtin_ctz(r)))) return 0;   /* as deliver() */
+    if (s < t) t = s;
+    return f < t ? f : t;
 }
 
 /* ---- ports ---- */
@@ -413,6 +433,7 @@ bool pc_start(const PcSetup *s)
     n = (uint32_t)strlen(s->args);
     wr(psp + 0x80, 1, n); memcpy(pc_mem + psp + 0x81, s->args, n); wr(psp + 0x81 + n, 1, 13);
     wr(0x410, 2, 0x21); wr(0x413, 2, 640);
+    memset(x86_dirty, DIRTY, sizeof x86_dirty);
     dta = psp + 0x80;
     mcb[0][0] = PSP_SEG; mcb[0][1] = 0xa000 - PSP_SEG; mcbs = 1;
     C.s[DS] = C.s[ES] = PSP_SEG; C.s[FS] = C.s[GS] = 0;
@@ -433,21 +454,34 @@ bool pc_start(const PcSetup *s)
 void (*pc_on_picture)(void);
 uint8_t pc_scratch[1 << 18];
 static struct { X86 c; uint8_t mem[0xa0000]; uint8_t *page[PAGES]; int ems[4]; void (*hook)(int); uint16_t *seen; } kept;
-void pc_borrow(void)
+static void pc_borrow_(void)
 {
     int i;
     kept.c = C; kept.hook = x86_on_hook; x86_on_hook = NULL; kept.seen = x86_seen; x86_seen = NULL;
-    memcpy(kept.mem, pc_mem, sizeof kept.mem);
+    for (i = 0; i < PIECES; i++) if (x86_dirty[i] & DIRTY_COPY) { memcpy(kept.mem + (i << PIECE), pc_mem + (i << PIECE), 1 << PIECE); x86_dirty[i] &= DIRTY_CODE; }
     memcpy(kept.page, x86_page, sizeof kept.page);
     memcpy(kept.ems, ems_map, sizeof kept.ems);
     for (i = 0; i < 16; i++) x86_page[40 + i] = pc_scratch + (i << 14);
 }
-void pc_return(void)
+void pc_borrow(void)
 {
+    NOW_BEGIN(NOW_BORROW);
+    pc_borrow_();
+    NOW_END();
+}
+static void pc_return_(void)
+{
+    int i;
     C = kept.c; x86_on_hook = kept.hook; x86_seen = kept.seen;
-    memcpy(pc_mem, kept.mem, sizeof kept.mem);
+    for (i = 0; i < PIECES; i++) if (x86_dirty[i] & DIRTY_COPY) { memcpy(pc_mem + (i << PIECE), kept.mem + (i << PIECE), 1 << PIECE); x86_dirty[i] = DIRTY_CODE; }
     memcpy(x86_page, kept.page, sizeof kept.page);
     memcpy(ems_map, kept.ems, sizeof kept.ems);
+}
+void pc_return(void)
+{
+    NOW_BEGIN(NOW_RETURN);
+    pc_return_();
+    NOW_END();
 }
 bool pc_call(uint16_t seg, uint16_t off, bool far_)
 {

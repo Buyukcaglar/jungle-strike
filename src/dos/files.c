@@ -2,6 +2,7 @@
  * The files a DOS game sees: what it wrote before (the folder of saved games), then the game's folder, then a CD image
  * (ISO, or BIN with raw sectors) in that folder.  Only names in the root are used: the games keep everything there. */
 #include "pc.h"
+#include "port.h"
 #include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,11 +17,21 @@ static struct { FILE *f; long start, size, pos; bool used, writes; } fh[32];
 
 static bool cd_read(uint32_t pos, void *to, uint32_t n)      /* pos: bytes of data from the disc's start */
 {
+    enum { MANY = 32 };                     /* sectors at once: a call for each is slow where the disc is a file on a memory card */
+    static uint8_t raw[MANY * 2352];
     uint8_t *p = to;
     while (n) {
-        uint32_t in = pos & 2047, k = 2048 - in < n ? 2048 - in : n;
-        if (_fseeki64(cd, (int64_t)(pos >> 11) * cd_sector + cd_skip + in, SEEK_SET) || fread(p, 1, k, cd) != k) return false;
-        p += k; pos += k; n -= k;
+        const uint32_t in = pos & 2047;
+        uint32_t have = (in + n + 2047) >> 11, i;
+        if (have > MANY) have = MANY;
+        if (_fseeki64(cd, (int64_t)(pos >> 11) * cd_sector, SEEK_SET)) return false;
+        have = (uint32_t)(fread(raw, 1, (size_t)have * (size_t)cd_sector, cd) / (size_t)cd_sector);
+        if (!have) return false;
+        for (i = 0; i < have && n; i++) {
+            const uint32_t at = pos & 2047, k = 2048 - at < n ? 2048 - at : n;
+            memcpy(p, raw + i * (uint32_t)cd_sector + (uint32_t)cd_skip + at, k);
+            p += k; pos += k; n -= k;
+        }
     }
     return true;
 }

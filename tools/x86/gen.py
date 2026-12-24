@@ -11,6 +11,7 @@ code that the program changes or replaces goes to the interpreter.  SEEDS: addre
 import argparse
 import glob
 import os
+import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -257,7 +258,7 @@ class Insn:
             if n is not None and self.reg in (4, 5, 6, 7) and 0 < (n & 31) < 8 * w:
                 fn = {4: 'shl1', 6: 'shl1', 5: 'shr1', 7: 'sar1'}[self.reg]
                 return self.rmw(w, lambda a: '%s(%s, %d, %d)' % (fn, a, n & 31, w))
-            return self.rmw(w, lambda a: 'shift(%d, %s, %s, %d)' % (self.reg, a, 'L(CX)' if n is None else n, w))
+            return self.rmw(w, lambda a: '%s(%d, %s, %s, %d)' % ('shift' if n is None else 'shift_c', self.reg, a, 'L(CX)' if n is None else n, w))
         if op in (0xc2, 0xc3):
             n = self.f(2) if op == 0xc2 else 0
             self.end = True
@@ -443,6 +444,27 @@ def main():
             skipped.append('%04x:%04x %s' % (s, o, e))
             continue
         blocks.append((s, o, at - o))
+        for w_, seg in ((l, m.group(1)) for l in dict.fromkeys(lines) if (m := re.match(r'    wr\(LIN\(ES, X\(DI\)\), 4, rd\(LIN\((\w+), X\(SI\)\), 4\)\); X\(SI\)', l))):
+            k = 0                                            # a row of movsd
+            while k < len(lines):
+                r = 1
+                while k + r < len(lines) and lines[k] == w_ and lines[k + r] == w_:
+                    r += 1
+                if lines[k] == w_ and r > 1:
+                    lines[k:k + r] = ['    movsd_row(%s, %d);\n' % (seg, r)]
+                k += 1
+        k = 0                                                # rows of them, a register added to di between
+        while k < len(lines):
+            m, r = re.match(r'    movsd_row\((\w+), (\d+)\);\n$', lines[k]), 1
+            a = re.match(r'    rs\(7, 2, alu\(0, rg\(7, 2\), rg\((\w+), 2\), 2\)\);\n$', lines[k + 1]) if m and k + 1 < len(lines) else None
+            if a and a.group(1) not in ('6', '7', 'SI', 'DI'):
+                while lines[k + 2 * r - 1:k + 2 * r + 1] == [lines[k + 1], lines[k]]:
+                    r += 1
+                if r > 1:
+                    lines[k:k + 2 * r - 1] = ['    movsd_rows(%s, %s, %d, %s);\n' % (m.group(1), m.group(2), r, a.group(1))]
+            k += 1
+        if cnt == 1 and p.image[s * 16 + o] == 0xe2 and at - o == 2 and p.image[s * 16 + o + 1] == 0xfe:
+            lines, cnt = ['    rec_delay(%s, %s);\n' % (h(o), h(at & 0xffff))], 0     # loop to itself: only time passes
         text.append('void b_%04x_%04x(void)\n{\n    C.now += %d;\n%s}\n' % (s, o, cnt, ''.join(lines)))
         if len(text) >= 400:
             flush()

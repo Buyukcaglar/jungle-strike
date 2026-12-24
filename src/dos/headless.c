@@ -13,11 +13,20 @@
 #include "synth.h"
 #include "view.h"
 #include "tour.h"
+#include "sample.h"
 #include <stdio.h>
 #include <stdlib.h>
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <time.h>
+#endif
 
+#ifdef _WIN32
 static double cpu_s(void) { FILETIME a, b, c, d; GetProcessTimes(GetCurrentProcess(), &a, &b, &c, &d); return (d.dwLowDateTime + 4294967296.0 * d.dwHighDateTime) / 1e7; }
+#else
+static double cpu_s(void) { return (double)clock() / CLOCKS_PER_SEC; }
+#endif
 
 extern const char game_dos[];               /* "DESERT" or "JUNGLE" */
 static const struct { const char *n; int sc; } keys[] = {
@@ -149,16 +158,23 @@ int main(int argc, char **argv)
     snprintf(name, sizeof name, "%s.EXE", game_dos);
     if (!prog || !pc_start(&(PcSetup){ prog, ps, name, args, 48000 })) { fprintf(stderr, "cannot start %s\n", name); return 2; }
     pc_film = no_film;
+#ifdef SOUND_THREAD
+    snd_wait = true;
+#endif
     if (view) { view_init(); view_shape(16.0 / 9 / ((4.0 / 3.0) / (320.0 / 200.0))); scene_on_own = on_own; }
     if (misses) x86_seen = calloc(1 << 20, 2);
     if (wav && (w = fopen(wav, "wb"))) fseek(w, 44, SEEK_SET);
     for (f = 1; f <= frames; f++) {
         static int16_t s[8192][2];
         int n;
+        sample_frame(f);
         for (i = 0; i < nin; i++) { if (in[i].from == f) pc_key(in[i].sc, true); if (in[i].to == f) pc_key(in[i].sc, false); }
-        for (i = 0; i < npoke; i++) if (poke[i].at == f) pc_mem[(LOAD_SEG << 4) + poke[i].a] = (uint8_t)poke[i].v;
+        for (i = 0; i < npoke; i++) if (poke[i].at == f) wr((LOAD_SEG << 4) + poke[i].a, 1, poke[i].v);
         if (t_from && f >= t_from) tour_frame();
         if (tour.done) frames = f;
+#ifdef REC_PROF
+        if (getenv("REC_PROF_FROM") && f == (unsigned)atoi(getenv("REC_PROF_FROM"))) { extern uint64_t rec_prof[65536][2]; extern uint32_t rec_interp[1 << 20]; memset(rec_prof, 0, sizeof rec_prof); memset(rec_interp, 0, sizeof rec_interp); }
+#endif
         if (calls && f == c_from) { x86_use_rec = false; x86_on_call = on_call; }
         if (calls && f == c_to) { x86_use_rec = true; x86_on_call = NULL; }
         if (calls && x86_on_call) fprintf(calls, "--- frame %u\n", f);
@@ -169,6 +185,7 @@ int main(int argc, char **argv)
         if (hash && f % hash == 0) printf("%u %08x\n", f, pc_hash());
         if (dump && f == dump_at) { FILE *o = fopen(dump, "wb"); if (o) { fwrite(pc_mem, 1, 1 << 20, o); fclose(o); } }
     }
+    sample_end();
     if (w) {
         uint32_t h[11] = { 0x46464952, 36 + total * 4, 0x45564157, 0x20746d66, 16, 0x20001, 48000, 192000, 0x100004, 0x61746164, total * 4 };
         fseek(w, 0, SEEK_SET); fwrite(h, 4, 11, w); fclose(w);
@@ -185,9 +202,20 @@ int main(int argc, char **argv)
         if (o) fclose(o);
         printf("%d places were interpreted, %d of them the program's own code\n", n, own);
     }
+#ifdef REC_PROF
+    if (getenv("REC_PROF")) {
+        extern uint64_t rec_prof[65536][2];
+        FILE *o = fopen(getenv("REC_PROF"), "w");
+        for (i = 0; o && i < rec_count; i++) if (rec_prof[i + 1][1])
+            fprintf(o, "%04x:%04x %llu %llu\n", rec_blocks[i].seg, rec_blocks[i].off, (unsigned long long)rec_prof[i + 1][0], (unsigned long long)rec_prof[i + 1][1]);
+        { extern uint32_t rec_interp[1 << 20]; for (i = 0; o && i < 1 << 20; i++) if (rec_interp[i]) fprintf(o, "interp:%05x 0 %u\n", (unsigned)i, rec_interp[i]); }
+        if (o) fclose(o);
+    }
+#endif
     tour_report(stdout);
     if (view) printf("%u ticks, %u of them the same as the game's own picture; worst %d pixels in frame %u\n", ticks, same, worst, worst_at);
     printf("%.1f s of processor time, %.0f million instructions a second\n", cpu_s(), (double)C.now / 1e6 / cpu_s());
+    printf("%.0f of %.0f million instructions skipped, %.0f million blocks run\n", (double)rec_skipped / 1e6, (double)C.now / 1e6, (double)rec_ran / 1e6);
     printf("%u frames, cs:ip %04x:%04x (image %04x:%04x)\n", f - 1, C.s[CS], C.ip, C.s[CS] - LOAD_SEG, C.ip);
     return 0;
 }

@@ -1,25 +1,29 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 /* scene_jungle.c - where Jungle Strike (DOS, CD) keeps its world. See scene.h. */
 #include "scene.h"
+#include "rec.h"
 
 /* The map: one sheet of tiles of 16x16 pixels, 256 of them; the number's next bits mirror a tile. */
+static uint32_t base, width;
+static void ids(int tx, int ty, int n, uint16_t *to) { rd_block((uint8_t *)to, ((base + (uint32_t)ty * width / 8) << 4 & 0xfffff) + (uint32_t)tx * 2, (uint32_t)n * 2); }
+static uint32_t first(uint32_t n) { return (n & 255) << 8; }
+static void draw(uint8_t *to, const uint8_t *p, uint32_t n)
+{
+    int r, c;
+    for (r = 0; r < 16; r++) {
+        const uint8_t *q = p + (n & 0x200 ? 15 - r : r) * 16;
+        uint8_t *o = to + r * SCENE_W;
+        if (!(n & 0x100)) memcpy(o, q, 16);
+        else for (c = 0; c < 16; c++) o[c] = q[15 - c];
+    }
+}
 static void map(const SceneGame *g, Scene *s)
 {
-    static uint8_t tile[0x10000];
-    const uint32_t t = (uint32_t)(uint16_t)(scene_map_ptr((uint16_t)scene_word(0x961d)) + 1) << 4, base = scene_word(0x961f);
-    const uint32_t width = scene_word((uint16_t)(0x17ea + scene_word(0x5b0a) * 2));
-    int x, y, i, r, c;
+    const SceneTiles t = {16, (uint32_t)(uint16_t)(scene_map_ptr((uint16_t)scene_word(0x961d)) + 1) << 4, ids, first, draw};
     (void)g;
-    for (i = 0; i < 0x10000; i += 4) { const uint32_t v = rd(t + (uint32_t)i, 4); memcpy(tile + i, &v, 4); }
-    for (y = s->y & ~15; y < s->y + s->h; y += 16) for (x = s->x & ~15; x < s->x + s->w; x += 16) {
-        const uint32_t n = rd(((base + (uint32_t)(y >> 4) * width / 8) << 4 & 0xfffff) + (uint32_t)(x >> 4) * 2, 2);
-        const uint8_t *p = tile + ((n & 255) << 8);
-        for (r = 0; r < 16; r++) for (c = 0; c < 16; c++) {
-            const int px = x + c - s->x, py = y + r - s->y;
-            if (px >= 0 && px < s->w && py >= 0 && py < s->h)
-                s->map[py * SCENE_W + px] = p[(n & 0x200 ? 15 - r : r) * 16 + (n & 0x100 ? 15 - c : c)];
-        }
-    }
+    base = scene_word(0x961f);
+    width = scene_word((uint16_t)(0x17ea + scene_word(0x5b0a) * 2));
+    scene_tiles(s, &t);
 }
 
 const SceneGame scene_game = {
@@ -31,4 +35,7 @@ const SceneGame scene_game = {
     .emit_static = 0xf090, .emit_moving = 0xf5e0, .map = map};
 
 /* the music device the player chose in the options: 0 none, 1 AdLib, 2 Sound Blaster, 3 MT-32, 4 Sound Canvas */
+const struct RecIdle rec_idle[] = {
+    {0x160c, false}, {0x1616, false}, {0x1704, false}, {0x18b5, false}, {0x23a0, false}, {0x3865, false}, {0x4711, false},
+    {0x0ade, true}, {0x0ae3, true}, {0x0af4, true}, {0x0af9, true}, {0x0b96, true}, {0x0b9b, true}, {0x0f09, true}, {0, false}};
 const uint32_t dos_music_at = 0x16d9 * 16 + 0x1dc9;     /* data segment, from where the program is loaded */

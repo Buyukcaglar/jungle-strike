@@ -3,20 +3,18 @@
  *
  * Both games have nine keys of their own choice in a table (DEFINE KEYS); the actions of input.c are sent as whatever is
  * there now. All other keys go to the game as they are, its F keys that this program uses with Shift. */
-#define WIN32_LEAN_AND_MEAN
-#define _WIN32_WINNT 0x0a00
 #include <SDL3/SDL.h>
-#include <windows.h>
-#include <bcrypt.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include "dat.h"
 #include "film.h"
 #include "machine.h"
 #include "pad.h"
+#include "par.h"
 #include "pc.h"
 #include "note.h"
 #include "scene.h"
+#include "sha1.h"
 #include "synth.h"
 #include "view.h"
 
@@ -101,9 +99,7 @@ bool mach_accepts(const char *path)
     char p[2048], name[32], hex[41] = "";
     const char *ext = strrchr(path, '.');
     uint8_t *d;
-    UCHAR h[20];
     size_t n = 0;
-    int i;
     snprintf(name, sizeof name, "%s.DAT", game_dos);
     if (!SDL_GetPathInfo(path, &pi)) return false;
     if (pi.type == SDL_PATHTYPE_DIRECTORY) {
@@ -111,8 +107,7 @@ bool mach_accepts(const char *path)
         if (!SDL_GetPathInfo(p, &pi)) return false;
     } else if (pi.size < 20 << 20 || !ext || (SDL_strcasecmp(ext, ".bin") && SDL_strcasecmp(ext, ".iso") && SDL_strcasecmp(ext, ".img"))) return false;
     if (!files_init(path, "?") || !(d = file_load(name, &n))) return false;
-    if (BCryptHash(BCRYPT_SHA1_ALG_HANDLE, NULL, 0, d, (ULONG)n, h, sizeof h) == 0)
-        for (i = 0; i < 20; i++) snprintf(hex + i * 2, 3, "%02x", h[i]);
+    sha1_text(d, n, hex);
     free(d);
     return !strcmp(hex, game_sha1);
 }
@@ -132,6 +127,12 @@ const char *mach_start(const char *path, const char *base)
 }
 
 /* the game's choice of a Roland synthesizer, in its options: which one plays, or why it cannot */
+static void tell(const char *text, double seconds)      /* the lock only now: drawing holds it for a third of the time */
+{
+    par_lock(LOCK_DRAW);
+    note_show(text, seconds);
+    par_unlock(LOCK_DRAW);
+}
 static void music(void)
 {
     static int was;
@@ -140,14 +141,15 @@ static void music(void)
     if (missing) {
         snprintf(t, sizeof t, "%s\nPut them into the folder \"roms\" beside this program.", missing == SYNTH_MT32 ? "MT-32: no ROMs" :
                  mach_canvas == CANVAS_ROMS ? "Sound Canvas: no complete set of ROMs" : "Sound Canvas: no complete set of ROMs, no SoundFont");
-        note_show(t, 5);
+        tell(t, 5);
     } else if (now != was && now) {
         snprintf(t, sizeof t, "Music: %s", synth_name(now));
-        note_show(t, 3);
+        tell(t, 3);
     }
     was = now;
 }
 
+bool mach_slows(void) { return false; }
 double mach_hz(void) { return (double)PC_HZ / (double)vga_frame(); }
 
 bool mach_frame(uint16_t p0, uint16_t p1)
@@ -187,9 +189,12 @@ const uint32_t *mach_picture(int *pitch, int *w, int *h)
 {
     static VgaPicture p;
     static uint32_t px[480][640];
+    static unsigned have;
     int x, y;
     *pitch = 640;
     if (film_on()) return film_picture(w, h);
+    if (have == vga_changes()) { *w = p.w; *h = p.h; return px[0]; }
+    have = vga_changes();
     vga_picture(&p);
     for (x = 0; x < 256; x++) p.pal[x] |= 0xff000000;
     for (y = 0; y < p.h; y++) for (x = 0; x < p.w; x++) px[y][x] = p.pal[p.pix[y][x]];
@@ -197,6 +202,8 @@ const uint32_t *mach_picture(int *pitch, int *w, int *h)
     return px[0];
 }
 
+const bool mach_overlay_stays = true;
+unsigned mach_overlay_no(void) { return scene_overlay_no; }
 const uint32_t *mach_overlay(int *h) { *h = 200; return view_scene() ? scene_overlay(view_scene()) : NULL; }
 
 /* A key that is an action already is sent by that; where the game has another meaning for it, that one counts only

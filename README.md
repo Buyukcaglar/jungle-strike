@@ -1,6 +1,7 @@
 # Jungle Strike 64bit
 
-A project to play *Jungle Strike* as a native 64-bit Windows program, by recompiling the original game.
+A project to play *Jungle Strike* as a native 64-bit Windows program, and as a native program of the PS Vita, by recompiling the
+original game.
 
 **Version 1.0.** Every campaign starts and the ending is reached in scripted tests; a complete playthrough by hand has not been
 reported yet, so reports are welcome.
@@ -12,9 +13,9 @@ reported yet, so reports are welcome.
 
 The DOS version is the better one (more colours, music on Roland devices); each version makes a program of its own.
 
-**You need your own copy of the game.** This repository contains scripts and the project's own code only. It has no
-game files and no code generated from them, and never will: the scripts here make your build from your own file, on
-your own computer.
+**You need your own copy of the game.** This repository contains scripts and the project's own code only, no
+game files and no code generated from them: on Windows your build is made from your own file, on your own computer. The
+packages for the PS Vita on the release page hold the recompiled program, but no game files: they play nothing without your copy.
 
 ## Installing (Windows 10 or 11, 64-bit)
 
@@ -31,6 +32,22 @@ checking the download; "More info", "Run anyway" starts it. If you would rather 
 
 The releases also hold a `.zip` with a portable program, for launchers and for playing without installing: it builds the game at
 the first start into a folder `data` beside itself.
+
+## PS Vita
+
+For a console that runs homebrew (HENkaku or later), with VitaShell. The picture is 960x544, the screen's own size, 60 pictures a second.
+
+1. Download the package from the [release page](../../releases/latest) and install it with VitaShell.
+2. Copy your game file into the folder of the table, with any file name. The program makes the folder when it is started, and
+   goes on by itself as soon as the file is there.
+
+| Package | Folder | File |
+|---|---|---|
+| `Jungle-Strike-v1.0-PSVita-DOS-nodata.vpk` | `ux0:data/JungleStrike` | the image of the DOS CD (`.bin` or `.iso`), or all files of that CD |
+| `Jungle-Strike-v1.0-PSVita-Genesis-nodata.vpk` | `ux0:data/JungleStrikeGenesis` | the cartridge image (`.bin`, `.md` or `.gen`) |
+
+The panel with the settings and the buttons, which can all be changed, is on Select. More: [`docs/30-vita.md`](docs/30-vita.md).
+The packages were tested on a console with scripted runs; nobody has reported a complete playthrough by hand yet.
 
 ## Building it yourself
 
@@ -78,6 +95,7 @@ were not found.
 
 * The widescreen picture and smooth motion: [`docs/10-scene.md`](docs/10-scene.md)
 * The DOS version: [`docs/20-dos.md`](docs/20-dos.md)
+* The PS Vita version: [`docs/30-vita.md`](docs/30-vita.md)
 
 ## Licence
 

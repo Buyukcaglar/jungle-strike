@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * The 386 of x86.h: the larger instructions, and the interpreter for code that was not recompiled. */
 #include "x86.h"
+#include "rec.h"
 #include <stdio.h>
 
 X86 C;
@@ -9,7 +10,49 @@ bool x86_use_rec = true;
 uint16_t *x86_seen;
 void (*x86_on_call)(void);
 uint32_t x86_hook[6];
+uint8_t x86_dirty[1 << (21 - PIECE)];
 void (*x86_on_hook)(int);
+
+uint32_t rd_page(uint32_t a, int w)
+{
+    uint8_t *p;
+    uint32_t v = 0;
+    a &= 0x1fffff;
+    if (a >= PAGES << 14) return ~0u;
+    p = x86_page[a >> 14];
+    if (!p) return vga_read(a, w);
+    if ((a & 0x3fff) + (uint32_t)w > 0x4000) return rd(a, 1) | rd(a + 1, 1) << 8 | (w == 4 ? rd(a + 2, 1) << 16 | rd(a + 3, 1) << 24 : 0);
+    p += a & 0x3fff;                                        /* memcpy with a size not known here would be a call */
+    if (w == 1) return *p;
+    if (w == 2) { uint16_t h; memcpy(&h, p, 2); return h; }
+    memcpy(&v, p, 4);
+    return v;
+}
+void rd_block(uint8_t *to, uint32_t a, uint32_t n)
+{
+    while (n) {
+        const uint32_t k = 0x4000 - (a & 0x3fff) < n ? 0x4000 - (a & 0x3fff) : n;
+        uint32_t i;
+        a &= 0x1fffff;
+        if (a < PAGES << 14 && x86_page[a >> 14]) memcpy(to, x86_page[a >> 14] + (a & 0x3fff), k);
+        else for (i = 0; i < k; i++) to[i] = (uint8_t)rd(a + i, 1);
+        to += k; a += k; n -= k;
+    }
+}
+void wr_page(uint32_t a, int w, uint32_t v)
+{
+    uint8_t *p;
+    a &= 0x1fffff;
+    if (a >= PAGES << 14) return;
+    p = x86_page[a >> 14];
+    if (!p) { vga_write(a, w, v); return; }
+    if ((a & 0x3fff) + (uint32_t)w > 0x4000) { int i; for (i = 0; i < w; i++) wr(a + (uint32_t)i, 1, v >> 8 * i); return; }
+    x86_wrote(a, (uint32_t)w);
+    p += a & 0x3fff;
+    if (w == 1) *p = (uint8_t)v;
+    else if (w == 2) { const uint16_t h = (uint16_t)v; memcpy(p, &h, 2); }
+    else memcpy(p, &v, 4);
+}
 
 uint32_t shift(int op, uint32_t a, uint32_t n, int w)
 {
@@ -20,8 +63,8 @@ uint32_t shift(int op, uint32_t a, uint32_t n, int w)
     if (!n) return a;
     switch (op) {
     case 0: case 1:                                                     /* rol, ror */
-        i = n % bits;
-        if (op) i = (bits - i) % bits;
+        i = n & (bits - 1);                                             /* bits: 8, 16 or 32 */
+        if (op) i = (bits - i) & (bits - 1);
         v = i ? (a << i | a >> (bits - i)) & m : a;
         if (op) { C.cf = v >> (bits - 1) & 1; C.of = (v >> (bits - 1) ^ v >> (bits - 2)) & 1; }
         else { C.cf = v & 1; C.of = (v >> (bits - 1) & 1) ^ C.cf; }
@@ -145,13 +188,55 @@ void aad(int n) { X(AX) = (uint8_t)(L(AX) + H(AX) * n); szp(L(AX), 1); C.cf = C.
 void pusha_(int w) { uint32_t sp = E(SP); int i; for (i = 0; i < 8; i++) push(i == SP ? sp : E(i), w); }
 void popa_(int w) { int i; for (i = 7; i >= 0; i--) { uint32_t v = pop(w); if (i != SP) rs(i, w, v); } }
 
-void string_(int op, int w, int rep, int seg, bool a32)
+static void string__(int op, int w, int rep, int seg, bool a32)
 {
     const uint32_t m = a32 ? ~0u : 0xffff;
     uint32_t si = E(SI) & m, di = E(DI) & m, n = rep ? E(CX) & m : 1;
     const uint32_t d = C.df ? (uint32_t)-w : (uint32_t)w;
     const uint32_t sb = (uint32_t)C.s[seg] << 4, db = (uint32_t)C.s[ES] << 4;
     uint32_t done = 0;
+    /* a long copy or fill in conventional memory at once, where it does the same as piece by piece */
+    if ((op == 0xa4 || op == 0xaa) && !C.df && n > 3 && n <= 0x10000u && di + n * (uint32_t)w <= 0x10000u && db + di + n * (uint32_t)w <= FLAT) {
+        uint8_t *to = pc_mem + db + di;
+        const uint32_t size = n * (uint32_t)w;
+        uint32_t i;
+        x86_wrote(db + di, size);
+        if (op == 0xa4) {
+            const uint32_t from = sb + si;
+            if (si + size <= 0x10000u && from + size <= FLAT && (from >= db + di + size || from + size <= db + di)) {
+                memcpy(to, pc_mem + from, size);
+                si = (si + size) & m; di = (di + size) & m; done = n;
+            }
+        } else {
+            const uint32_t v = E(AX);
+            if (w == 1) memset(to, (int)(v & 255), size);
+            else if (w == 2) for (i = 0; i < size; i += 2) { const uint16_t h = (uint16_t)v; memcpy(to + i, &h, 2); }
+            else for (i = 0; i < size; i += 4) memcpy(to + i, &v, 4);
+            di = (di + size) & m; done = n;
+        }
+    }
+    /* the same by the pages, and to the screen */
+    if (op == 0xa4 && !C.df && n - done > 3 && n <= 0x10000u && si + (n - done) * (uint32_t)w <= 0x10000u && di + (n - done) * (uint32_t)w <= 0x10000u) {
+        while (done < n) {
+            const uint32_t from = (sb + si) & 0x1fffff, to = (db + di) & 0x1fffff;
+            uint32_t k = (n - done) * (uint32_t)w;
+            const uint8_t *p;
+            uint8_t *q;
+            if (from >= PAGES << 14 || to >= PAGES << 14 || !(p = x86_page[from >> 14])) break;
+            q = x86_page[to >> 14];
+            p += from & 0x3fff;
+            if (k > 0x4000 - (from & 0x3fff)) k = 0x4000 - (from & 0x3fff);
+            if (k > 0x4000 - (to & 0x3fff)) k = 0x4000 - (to & 0x3fff);
+            k -= k % (uint32_t)w;
+            if (!k) break;                                  /* one that goes over the edge of a page */
+            if (q) {
+                q += to & 0x3fff;
+                if (q < p + k && p < q + k) break;          /* they overlap: piece by piece */
+                memcpy(q, p, k); x86_wrote(to, k);
+            } else if (!vga_copy(to, p, k)) break;
+            si = (si + k) & m; di = (di + k) & m; done += k / (uint32_t)w;
+        }
+    }
     for (; done < n;) {
         bool stop = false;
         switch (op) {
@@ -170,9 +255,17 @@ void string_(int op, int w, int rep, int seg, bool a32)
     else { X(SI) = (uint16_t)si; X(DI) = (uint16_t)di; if (rep) X(CX) = (uint16_t)(X(CX) - done); }
     C.now += done / 2;
 }
+void string_(int op, int w, int rep, int seg, bool a32)
+{
+    NOW_BEGIN(NOW_STRING);
+    string__(op, w, rep, seg, a32);
+    NOW_END();
+}
 
+unsigned x86_ints;
 void x86_int(int n)
 {
+    x86_ints++;
     push(flags_get(), 2); push(C.s[CS], 2); push(C.ip, 2);
     C.ifl = C.tf = 0;
     C.ip = (uint16_t)rd((uint32_t)n * 4, 2);
@@ -401,6 +494,10 @@ void x86_one(void) { C.now++; one(); }        /* for the test */
 void x86_step(void)
 {
     bool end;
+#ifdef REC_PROF
+    extern uint32_t rec_interp[1 << 20];
+    rec_interp[LIN(CS, C.ip) & 0xfffff]++;
+#endif
     if (x86_seen) x86_seen[LIN(CS, C.ip) & 0xfffff] = C.s[CS];
     do {
         C.now++;
@@ -416,11 +513,12 @@ void x86_step(void)
 void x86_run_until(uint64_t when)
 {
     while (C.now < when) {
-        if (x86_due()) { pc_events(); continue; }
+        if (x86_due()) { rec_now = NOW_EVENTS; pc_events(); continue; }
         if (C.halted) { C.now = C.next < when ? C.next : when; continue; }
-        if (C.s[CS] >= 0xf000) { pc_rom(); continue; }
+        if (C.s[CS] >= 0xf000) { rec_now = NOW_ROM; pc_rom(); continue; }
         if (x86_use_rec && x86_rec_run(when)) continue;
         if (x86_on_hook) { int i; for (i = 0; i < 6; i++) if (x86_hook[i] == LIN(CS, C.ip)) x86_on_hook(i); }
+        rec_now = NOW_STEP;
         x86_step();
     }
 }

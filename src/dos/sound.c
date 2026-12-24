@@ -5,6 +5,15 @@
 #include "pc.h"
 #include "synth.h"
 #include <math.h>
+#ifdef SOUND_THREAD                         /* PS Vita: the AdLib is played by another core, see "mixing" */
+#include <pthread.h>
+#include <sched.h>
+#include <semaphore.h>
+#include <stdatomic.h>
+#ifdef __vita__
+#include <psp2/kernel/threadmgr.h>
+#endif
+#endif
 
 #define SB_BASE 0x220
 #define SB_IRQ 7
@@ -590,6 +599,73 @@ static void mpu_command(uint8_t v)
     if (g_mpu.out_n < 8) g_mpu.out[g_mpu.out_n++] = 0xFE;
 }
 
+/* ==== the AdLib: written to at the frame that is made next, played one frame at a time ========================= */
+#define KEEP 16384                          /* frames that wait for the host */
+static int rate_;
+static uint64_t made, sample_at;            /* so many samples; when the next one is due */
+static int32_t opl_frame(void)
+{
+    g_opl.pos += OPL_RATE / rate_;
+    while (g_opl.pos >= 1.0) {
+        int32_t s = opl_sample();
+        g_opl.last = g_opl.cur;
+        g_opl.cur = (int16_t)(s > 32767 ? 32767 : s < -32768 ? -32768 : s);
+        g_opl.pos -= 1.0;
+    }
+    return g_opl.last + (int32_t)((g_opl.cur - g_opl.last) * g_opl.pos);
+}
+#ifdef SOUND_THREAD
+/* The same frames, made by a thread that gets the writes with the number of the frame they come before. The registers of
+ * the timers, which the games read, stay on this side. */
+enum { WRITES = 8192 };
+static struct { uint32_t at; uint8_t r, v; } writes[WRITES];
+static atomic_uint w_in, w_out, fm_goal, fm_done;
+static int16_t fm_ring[KEEP];
+static uint32_t fm_told;
+static sem_t fm_work;
+bool snd_wait;
+static void *fm_thread(void *arg)
+{
+    (void)arg;
+#ifdef __vita__
+    sceKernelChangeThreadCpuAffinityMask(sceKernelGetThreadId(), SCE_KERNEL_CPU_MASK_USER_1);
+    sceKernelChangeThreadPriority(sceKernelGetThreadId(), 0x10000100 - 31);       /* before the drawing there */
+#endif
+    for (;;) {
+        uint32_t to, f;
+        sem_wait(&fm_work);
+        to = atomic_load_explicit(&fm_goal, memory_order_acquire);
+        for (f = atomic_load_explicit(&fm_done, memory_order_relaxed); f != to; f++) {
+            uint32_t w = atomic_load_explicit(&w_out, memory_order_relaxed);
+            while (w != atomic_load_explicit(&w_in, memory_order_acquire) && (int32_t)(writes[w % WRITES].at - f) <= 0) {
+                opl_write(writes[w % WRITES].r, writes[w % WRITES].v);
+                atomic_store_explicit(&w_out, ++w, memory_order_release);
+            }
+            fm_ring[f % KEEP] = (int16_t)opl_frame();
+            if (!(f & 63)) atomic_store_explicit(&fm_done, f, memory_order_release);
+        }
+        atomic_store_explicit(&fm_done, to, memory_order_release);
+    }
+    return NULL;
+}
+static void fm_tell(void)
+{
+    fm_told = (uint32_t)made;
+    atomic_store_explicit(&fm_goal, fm_told, memory_order_release);
+    sem_post(&fm_work);
+}
+static void opl_out(uint8_t r, uint8_t v)
+{
+    const uint32_t w = atomic_load_explicit(&w_in, memory_order_relaxed);
+    if (r >= 2 && r <= 4) { opl_write(r, v); return; }
+    while (w - atomic_load_explicit(&w_out, memory_order_acquire) >= WRITES) { fm_tell(); sched_yield(); }
+    writes[w % WRITES].at = (uint32_t)made; writes[w % WRITES].r = r; writes[w % WRITES].v = v;
+    atomic_store_explicit(&w_in, w + 1, memory_order_release);
+}
+#else
+static void opl_out(uint8_t r, uint8_t v) { opl_write(r, v); }
+#endif
+
 /* ==== ports ============================================================================================== */
 void snd_out(int port, uint8_t v)
 {
@@ -616,7 +692,7 @@ void snd_out(int port, uint8_t v)
         return;
     }
     if (port == 0x389 || port == SB_BASE + 9 || port == SB_BASE + 1) {
-        opl_write(g_opl.addr, v);
+        opl_out(g_opl.addr, v);
         return;
     }
     if (port == SB_BASE + 6) {
@@ -673,11 +749,10 @@ uint8_t snd_in(int port)
 }
 
 /* ==== mixing ========================================================================================== */
-#define KEEP 16384                          /* frames that wait for the host */
-static int16_t buf[KEEP][2];
+typedef struct { uint32_t no; int32_t dg, sp; int16_t l, r; } Frame;      /* all but the AdLib, which is added when the host takes it */
+static Frame buf[KEEP];
+static int16_t fm_own[KEEP];                /* the AdLib, where no thread makes it */
 static unsigned head, tail;
-static uint64_t made;
-static int rate_;
 static double sp_step, sp_pos;
 
 void snd_speaker(uint32_t divisor, bool on)
@@ -697,47 +772,74 @@ void snd_init(int rate)
     synth_use(SYNTH_NONE);
     for (n = 0; n < 18; n++) { g_opl.op[n].env = 511; g_opl.op[n].stage = 3; }
     g_opl.noise = 1;
-    rate_ = rate; made = 0; head = tail = 0; sp_step = 0;
+#ifdef SOUND_THREAD
+    if (!rate_) { pthread_t t; rate_ = rate; sem_init(&fm_work, 0, 0); pthread_create(&t, NULL, fm_thread, NULL); }
+#endif
+    rate_ = rate; made = sample_at = 0; head = tail = 0; sp_step = 0;
+}
+uint64_t snd_quiet(void)
+{
+    if (g_sb.irq_req) return 0;
+    if (!g_sb.playing || g_sb.paused || g_sb.rate <= 0) return ~0ull;
+    if (g_sb.left < 4) return 0;
+    return made * PC_HZ / (uint64_t)rate_ + (uint64_t)((double)(g_sb.left - 3) * PC_HZ / g_sb.rate);
 }
 void snd_run(void)
 {
     static bool busy;
     static int16_t syn[1024][2];
     int si = 0, sn = 0;
-    uint64_t due = C.now * (uint64_t)rate_ / PC_HZ;
-    const double opl_step = OPL_RATE / rate_;
+    uint64_t due;
     if (busy) return;
+    if (C.now < sample_at) {                                /* asked at every port access, and most are between two samples */
+        if (g_sb.irq_req) { g_sb.irq_req = 0; pc_irq(SB_IRQ); }
+        return;
+    }
+    due = C.now * (uint64_t)rate_ / PC_HZ;
     busy = true;
     for (; made < due; made++) {
-        int32_t fm, dg = 0, v, l, r;
+        int32_t dg = 0, v = 0;
         if (si == sn) { sn = due - made < 1024 ? (int)(due - made) : 1024; si = 0; synth_render(&syn[0][0], sn); }
-        g_opl.pos += opl_step;
-        while (g_opl.pos >= 1.0) {
-            int32_t s = opl_sample();
-            g_opl.last = g_opl.cur;
-            g_opl.cur = (int16_t)(s > 32767 ? 32767 : s < -32768 ? -32768 : s);
-            g_opl.pos -= 1.0;
-        }
-        fm = g_opl.last + (int32_t)((g_opl.cur - g_opl.last) * g_opl.pos);
+#ifndef SOUND_THREAD
+        fm_own[made % KEEP] = (int16_t)opl_frame();
+#endif
         if (g_sb.playing && !g_sb.paused) {
             g_sb.phase += g_sb.rate / rate_;
             while (g_sb.phase >= 1.0) { g_sb.prev = g_sb.cur; g_sb.cur = sb_fetch(); g_sb.phase -= 1.0; }
             dg = g_sb.prev + (int32_t)((g_sb.cur - g_sb.prev) * g_sb.phase);
         } else if (g_sb.playing || g_sb.cmd == 0x10) dg = g_sb.cur;
         if (!g_sb.speaker) dg = 0;
-        v = (fm + dg) * 3 / 4;                              /* room for nine voices and samples at full scale */
-        if (sp_step > 0) { sp_pos += sp_step; sp_pos -= floor(sp_pos); v += sp_pos < 0.5 ? 3000 : -3000; }
-        l = v + syn[si][0]; r = v + syn[si][1]; si++;
-        l = l > 32767 ? 32767 : l < -32768 ? -32768 : l;
-        r = r > 32767 ? 32767 : r < -32768 ? -32768 : r;
-        if (head - tail < KEEP) { buf[head % KEEP][0] = (int16_t)l; buf[head % KEEP][1] = (int16_t)r; head++; }
+        if (sp_step > 0) { sp_pos += sp_step; sp_pos -= floor(sp_pos); v = sp_pos < 0.5 ? 3000 : -3000; }
+        if (head - tail < KEEP) { buf[head % KEEP] = (Frame){(uint32_t)made, dg, v, syn[si][0], syn[si][1]}; head++; }
+        si++;
     }
+    sample_at = ((made + 1) * PC_HZ + (uint64_t)rate_ - 1) / (uint64_t)rate_;
+#ifdef SOUND_THREAD
+    if ((uint32_t)made - fm_told >= 128) fm_tell();
+#endif
     busy = false;
     if (g_sb.irq_req) { g_sb.irq_req = 0; pc_irq(SB_IRQ); }
 }
 int snd_take(int16_t *to, int frames)
 {
     int n = 0;
-    for (; n < frames && tail != head; n++, tail++) { to[n * 2] = buf[tail % KEEP][0]; to[n * 2 + 1] = buf[tail % KEEP][1]; }
+#ifdef SOUND_THREAD
+    if (fm_told != (uint32_t)made) fm_tell();
+    while (snd_wait && atomic_load(&fm_done) != (uint32_t)made) sched_yield();     /* the tests want all of them */
+#endif
+    for (; n < frames && tail != head; n++, tail++) {
+        const Frame *f = &buf[tail % KEEP];
+        int32_t v, l, r;
+#ifdef SOUND_THREAD
+        if ((int32_t)(atomic_load_explicit(&fm_done, memory_order_acquire) - f->no) <= 0) break;
+        v = fm_ring[f->no % KEEP];
+#else
+        v = fm_own[f->no % KEEP];
+#endif
+        v = (v + f->dg) * 3 / 4 + f->sp;                    /* room for nine voices and samples at full scale */
+        l = v + f->l; r = v + f->r;
+        to[n * 2] = (int16_t)(l > 32767 ? 32767 : l < -32768 ? -32768 : l);
+        to[n * 2 + 1] = (int16_t)(r > 32767 ? 32767 : r < -32768 ? -32768 : r);
+    }
     return n;
 }

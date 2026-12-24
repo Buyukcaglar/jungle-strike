@@ -31,6 +31,21 @@ entry `!`.
   screen shows the very picture the game made of that tick; otherwise (cockpit, menus) the game's own picture does.
 * **Films** (`film.c`): played in place of `PLAYGDV.EXE`; the game stands still meanwhile; any key or button ends one.
 
+## Speed
+All of this gives the very state, picture and sound of single instructions; that was checked for each step (`docs/30-vita.md`).
+
+* `loop $`, two thirds of all instructions, is computed at once (`rec_delay`), and so are whole rounds of the loops in which the
+  games wait for an interrupt or the blank (`idle` in `rec.c`, the places in `rec_idle` of `scene_GAME.c`): when a round brought the
+  processor back to the same state and nothing can happen before a known time (`pc_quiet`). A look through the table of keys
+  is one step (`scan`).
+* Both games write themselves 512 small routines that draw eight pixels each; `row` in `rec.c` does what they do.
+* A block remembers where it led, and its bytes are compared again only when their 256 bytes were written to (`x86_dirty`). The
+  same marks tell `pc_borrow` what to copy.
+* Each scene keeps its own map and draws only tiles that are new or changed (`scene_tiles`); the texts in front are made
+  again only when they or the colours change (`scene_overlay`).
+* The rows of a tile, which the games copy one by one, are one step (`movsd_rows`).
+* The planes of the video memory are kept in an order in which 320x200 in 256 colours is one plain piece (`vga.c`).
+
 ## Checks
 
 * `GAME_headless CD --frames N --input ... --view` compares every tick's scene with the game's own picture, pixel by pixel.

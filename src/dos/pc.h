@@ -29,6 +29,7 @@ void pc_key(int scancode, bool down);       /* set 1; 0xe000 | code for the exte
 void pc_log(const char *fmt, ...);
 uint32_t pc_hash(void);                     /* of registers and memory */
 void pc_irq(int n);                         /* an interrupt request, 0 to 7 */
+uint64_t pc_quiet(void);                    /* until then no interrupt comes and no blank begins, if the game changes nothing */
 void pc_soon(uint64_t when);                /* look at the events no later than this */
 
 extern void (*pc_on_picture)(void);         /* called at every vertical blank */
@@ -57,19 +58,25 @@ uint32_t vga_in(int port);
 void vga_out(int port, uint8_t v);
 typedef struct { int w, h; uint8_t pix[480][640]; uint32_t pal[256]; } VgaPicture;   /* pal: 0x00RRGGBB */
 void vga_picture(VgaPicture *p);            /* what the screen shows, now */
+unsigned vga_changes(void);                 /* another number: vga_picture may give something else */
 void vga_colors(uint32_t *pal);             /* as in VgaPicture */
 bool vga_shows(const uint8_t *pix);         /* the screen shows these 320x200 pixels */
 void vga_bios(void);                        /* int 10h */
 uint64_t vga_next_blank(uint64_t now);      /* when the next vertical blank starts, in instructions */
 
+uint64_t vga_quiet(void);                   /* when the blank bit of port 3DAh changes next */
 uint64_t vga_frame(void);                   /* how long a picture lasts, in instructions */
 
 /* sound.c */
 void snd_init(int rate);
 void snd_out(int port, uint8_t v);
 uint8_t snd_in(int port);
+uint64_t snd_quiet(void);                   /* until then the sound card asks for no interrupt */
 void snd_run(void);                         /* make the sound up to now */
 void snd_speaker(uint32_t divisor, bool on);
+#ifdef SOUND_THREAD
+extern bool snd_wait;                       /* snd_take waits for the thread that plays the AdLib */
+#endif
 int snd_take(int16_t *to, int frames);
 int snd_midi_missing(void);                 /* the Roland synthesizer the game asked for and found no ROMs of, once; synth.h */
 extern const uint32_t dos_music_at;         /* the game's music device, from the load address: 3 MT-32, 4 Sound Canvas (scene_GAME.c) */

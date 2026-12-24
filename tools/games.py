@@ -11,8 +11,12 @@ GAMES = {
     'jungle': ('dos', 'Jungle Strike', 'DOS, CD (with Desert Strike)', 'JUNGLE.DAT', '1406dc0d29e6809312d4e8bd67c43c692a781481'),
     'jungle-gen': ('genesis', 'Jungle Strike', 'Genesis, USA/Europe/Japan', 0x200000, '7a7568e39341b1bb218280ee05c2b37c273317b5'),
 }
-VERSION = '1.0'                                     # of this project, for the About box, the installers and the releases
+VERSIONS = {'battletech': '1.1'}                    # of the published games, for the About box, the installers and the releases; else 1.0
 IMAGES = ('.bin', '.iso', '.img')
+
+
+def version(game):
+    return VERSIONS.get(game, '1.0')
 
 
 def page(game):

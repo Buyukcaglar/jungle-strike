@@ -3,8 +3,13 @@
  * CRTC's addressing, the attribute controller and the palette, on virtual time.  From the author's Worms United 64bit
  * project (src/rt/vga.c). */
 #include "pc.h"
+#include "rec.h"
 
-static uint8_t g_plane[4][65536];
+/* The four planes of 64 KB, in an order in which the usual mode (256 colours, "chained": byte a is in plane a & 3 at a & ~3)
+ * is one plain piece at the start, and the four pixels at one offset are neighbours in the other modes. */
+static uint8_t g_vram[4 << 16];
+#define AT(o) ((((o) >> 2 & 0x3fffu) | ((o) & 3u) << 14) << 2)
+#define PLANE(p, o) g_vram[AT((uint32_t)(o)) | (uint32_t)(p)]
 static uint8_t g_latch[4];
 static uint8_t g_seq[8], g_seq_idx;
 static uint8_t g_gc[16], g_gc_idx;
@@ -14,6 +19,8 @@ static uint8_t g_dac[256][3], g_dac_widx, g_dac_ridx, g_dac_comp, g_dac_rcomp, g
 static uint8_t g_misc = 0x63;
 static int g_mode = 3;
 static uint32_t g_start;                      /* the start address this frame shows */
+static unsigned g_changes = 1;                /* counts everything that can change the picture */
+static unsigned g_colours;                    /* those of them that change colours only: the games cycle some all the time */
 
 /* ---- standard register sets (as the BIOS programs them) --------------------------------------------- */
 typedef struct ModeRegs {
@@ -92,7 +99,8 @@ static void default_dac(void)
 
 void vga_init(void)
 {
-    memset(g_plane, 0, sizeof g_plane);
+    g_changes++;
+    memset(g_vram, 0, sizeof g_vram);
     load_regs(&MODE03);
     default_dac();
     g_mode = 3;
@@ -100,6 +108,7 @@ void vga_init(void)
 
 void vga_mode(int mode)
 {
+    g_changes++;
     int clear = !(mode & 0x80);
     mode &= 0x7F;
     switch (mode) {
@@ -118,9 +127,10 @@ void vga_mode(int mode)
         break;
     }
     g_mode = mode;
-    if (clear) memset(g_plane, 0, sizeof g_plane);
+    if (clear) memset(g_vram, 0, sizeof g_vram);
     if (mode != 3) default_dac();
     pc_mem[0x449] = (uint8_t)mode;
+    x86_wrote(0x449, 1);
     g_start = 0;
 }
 
@@ -155,13 +165,13 @@ static uint8_t read8(uint32_t a)
     if (g_seq[4] & 0x08) { /* chain 4 */
         p = (int)(off & 3u);
         off &= 0xFFFCu;
-        return g_plane[p][off];
+        return PLANE(p, off);
     }
     if (!(g_seq[4] & 0x04)) { /* odd/even */
         p = (int)(off & 1u) | (g_gc[4] & 2);
-        return g_plane[p & 3][off & ~1u];
+        return PLANE(p & 3, off & ~1u);
     }
-    for (p = 0; p < 4; p++) g_latch[p] = g_plane[p][off];
+    for (p = 0; p < 4; p++) g_latch[p] = PLANE(p, off);
     if (g_gc[5] & 0x08) { /* read mode 1: colour compare */
         uint8_t res = 0;
         int bit;
@@ -201,14 +211,14 @@ static void write8(uint32_t a, uint8_t v)
     if (g_seq[4] & 0x08) { /* chain 4: the mode 13h fast path */
         p = (int)(off & 3u);
         if (mask & (1 << p)) {
-            g_plane[p][off & 0xFFFCu] = v;
+            PLANE(p, off & 0xFFFCu) = v;
         }
         return;
     }
     if (!(g_seq[4] & 0x04)) { /* odd/even */
         p = (int)(off & 1u);
-        if (mask & (1 << p)) g_plane[p][off & ~1u] = v;
-        if (mask & (4 << p)) g_plane[p + 2][off & ~1u] = v;
+        if (mask & (1 << p)) PLANE(p, off & ~1u) = v;
+        if (mask & (4 << p)) PLANE(p + 2, off & ~1u) = v;
         return;
     }
     {
@@ -243,7 +253,7 @@ static void write8(uint32_t a, uint8_t v)
             val[p] = d;
         }
         for (p = 0; p < 4; p++)
-            if (mask & (1 << p)) g_plane[p][off] = val[p];
+            if (mask & (1 << p)) PLANE(p, off) = val[p];
     }
 }
 
@@ -258,16 +268,35 @@ uint64_t vga_next_blank(uint64_t now)
 {
     uint64_t f = ns_insns((uint64_t)lines() * LINE_NS), b = ns_insns((uint64_t)blank_line() * LINE_NS);
     while (frame_at + b <= now) frame_at += f;
-    g_start = (uint32_t)g_crtc[0x0C] << 8 | g_crtc[0x0D];
+    {
+        const uint32_t was = g_start;
+        g_start = (uint32_t)g_crtc[0x0C] << 8 | g_crtc[0x0D];
+        g_changes += g_start != was;
+    }
     return frame_at + b;
 }
 uint64_t vga_frame(void) { return ns_insns((uint64_t)lines() * LINE_NS); }
 static uint32_t status(void)
 {
-    uint64_t f = ns_insns((uint64_t)lines() * LINE_NS), b = ns_insns((uint64_t)blank_line() * LINE_NS), l = ns_insns(LINE_NS);
-    uint64_t t = (C.now + 64 * f - frame_at) % f;        /* frame_at may be one frame ahead */
+    static uint32_t of_lines, of_blank, f, b, l;
+    const int64_t since = (int64_t)(C.now - frame_at);
+    uint32_t t;
+    if (of_lines != lines() || of_blank != blank_line()) {
+        of_lines = lines(); of_blank = blank_line();
+        f = (uint32_t)ns_insns((uint64_t)of_lines * LINE_NS); b = (uint32_t)ns_insns((uint64_t)of_blank * LINE_NS); l = (uint32_t)ns_insns(LINE_NS);
+    }
+    if (since >= 0 && since < f) t = (uint32_t)since;
+    else if (since < 0 && since >= -(int64_t)f) t = (uint32_t)(since + f);      /* frame_at may be one frame ahead */
+    else t = (uint32_t)((C.now + 64 * (uint64_t)f - frame_at) % f);
     bool blank = t >= b && t < b + 2 * l * 8, off = t / l >= 400 * lines() / 449u || t % l > l * 4 / 5;
     return (off || blank ? 1u : 0) | (blank ? 8u : 0);
+}
+
+uint64_t vga_quiet(void)
+{
+    const uint64_t f = ns_insns((uint64_t)lines() * LINE_NS), b = ns_insns((uint64_t)blank_line() * LINE_NS), l = ns_insns(LINE_NS);
+    const uint64_t t = (C.now + 64 * f - frame_at) % f, end = b + 2 * l * 8;
+    return C.now - t + (t < b ? b : t < end ? end : f + b);
 }
 
 uint32_t vga_in(int port)
@@ -321,6 +350,8 @@ uint32_t vga_in(int port)
 
 void vga_out(int port, uint8_t v)
 {
+    /* all but the choice of a register and what only writing depends on: maps, latches, masks */
+    if (port != 0x3C4 && port != 0x3C5 && port != 0x3CE && port != 0x3D4 && port != 0x3C7 && port != 0x3C8 && !(port == 0x3CF && (g_gc_idx & 15) != 6)) g_changes++;
     switch (port) {
     case 0x3C0:
         if (!g_attr_flip)
@@ -351,6 +382,7 @@ void vga_out(int port, uint8_t v)
         return;
     case 0x3C9:
         g_dac[g_dac_widx][g_dac_comp] = v & 63;
+        g_colours++;
         if (++g_dac_comp == 3) {
             g_dac_comp = 0;
             g_dac_widx++;
@@ -386,7 +418,7 @@ static uint32_t rgb(int i)
     uint32_t r = g_dac[i][0], g = g_dac[i][1], b = g_dac[i][2];
     return (r << 2 | r >> 4) << 16 | (g << 2 | g >> 4) << 8 | (b << 2 | b >> 4);
 }
-void vga_picture(VgaPicture *p)
+static void vga_picture_(VgaPicture *p)
 {
     const int c256 = g_attr[0x10] & 0x40, wide = (g_crtc[1] + 1) * (c256 ? 4 : 8);
     const uint32_t split = g_crtc[0x18] | (uint32_t)(g_crtc[7] & 0x10) << 4 | (uint32_t)(g_crtc[9] & 0x40) << 3;
@@ -401,30 +433,100 @@ void vga_picture(VgaPicture *p)
     if (!(g_gc[6] & 1)) { p->w = 320; p->h = 200; memset(p->pix, 0, sizeof p->pix); p->pal[0] = 0; return; }   /* text */
     for (y = 0; y < p->h; y++, line += offset) {
         if (y && (uint32_t)(y * row) > split && (uint32_t)((y - 1) * row) <= split) line = 0;
-        if (c256) for (x = 0; x < p->w; x++) p->pix[y][x] = g_plane[x & 3][((line + (uint32_t)(x >> 2)) << shift) & 0xffff] & g_pel_mask;
+        if (c256 && g_pel_mask == 0xff && shift == 2 && (line << 2 & 0xffff) + (uint32_t)p->w <= 0x10000) memcpy(p->pix[y], g_vram + (line << 2 & 0xffff), (size_t)p->w);
+        else if (c256 && !(p->w & 3) && g_pel_mask == 0xff) {
+            uint32_t a = line;
+            for (x = 0; x < p->w; x += 4, a++) memcpy(p->pix[y] + x, g_vram + AT(a << shift & 0xffff), 4);
+        } else if (c256) for (x = 0; x < p->w; x++) p->pix[y][x] = PLANE(x & 3, ((line + (uint32_t)(x >> 2)) << shift) & 0xffff) & g_pel_mask;
         else for (x = 0; x < p->w; x++) {
             uint32_t a = ((line + (uint32_t)(x >> 3)) << shift) & 0xffff;
-            int b = 7 - (x & 7), c = (g_plane[0][a] >> b & 1) | (g_plane[1][a] >> b & 1) << 1 | (g_plane[2][a] >> b & 1) << 2 | (g_plane[3][a] >> b & 1) << 3;
+            int b = 7 - (x & 7), c = (PLANE(0, a) >> b & 1) | (PLANE(1, a) >> b & 1) << 1 | (PLANE(2, a) >> b & 1) << 2 | (PLANE(3, a) >> b & 1) << 3;
             uint8_t v = g_attr[c & g_attr[0x12] & 15] & 0x3f;
             p->pix[y][x] = g_attr[0x10] & 0x80 ? (uint8_t)((v & 15) | (g_attr[0x14] & 15) << 4) : (uint8_t)(v | (g_attr[0x14] & 12) << 4);
         }
     }
 }
+void vga_picture(VgaPicture *p)
+{
+    NOW_BEGIN(NOW_PICTURE);
+    vga_picture_(p);
+    NOW_END();
+}
+unsigned vga_changes(void) { return g_changes; }
 void vga_colors(uint32_t *pal) { int i; for (i = 0; i < 256; i++) pal[i] = rgb(i); }
-bool vga_shows(const uint8_t *pix)
+static bool plain_320x200(void)             /* the usual mode, no split, no wrap */
+{
+    const int vdisp = (g_crtc[0x12] | (g_crtc[7] & 2) << 7 | (g_crtc[7] & 0x40) << 3) + 1, row = ((g_crtc[9] & 31) + 1) * (g_crtc[9] & 0x80 ? 2 : 1);
+    const uint32_t split = g_crtc[0x18] | (uint32_t)(g_crtc[7] & 0x10) << 4 | (uint32_t)(g_crtc[9] & 0x40) << 3;
+    return (g_attr[0x10] & 0x40) && (g_gc[6] & 1) && g_pel_mask == 0xff && g_crtc[1] == 79 && vdisp / row == 200 && (uint32_t)(199 * row) <= split &&
+           (g_crtc[0x14] & 0x40) && (g_start << 2 & 0xffff) + 199u * g_crtc[0x13] * 8u + 320 <= 0x10000;
+}
+static bool vga_shows_(const uint8_t *pix)
 {
     static VgaPicture p;
+    static unsigned have;                                   /* p is the picture after so many changes */
     int y;
-    vga_picture(&p);
+    if ((g_attr[0x10] & 0x40) && (g_gc[6] & 1) && g_pel_mask == 0xff) {     /* most are not: a look at some pixels first */
+        const int shift = g_crtc[0x14] & 0x40 ? 2 : g_crtc[0x17] & 0x40 ? 0 : 1;
+        for (y = 0; y < 320; y += 7) if (PLANE(y & 3, ((g_start + (uint32_t)(y >> 2)) << shift) & 0xffff) != pix[y]) return false;
+    }
+    if (plain_320x200()) {                                  /* the same without making a picture first */
+        for (y = 0; y < 200; y++) if (memcmp(g_vram + (g_start << 2 & 0xffff) + (uint32_t)y * g_crtc[0x13] * 8u, pix + y * 320, 320)) return false;
+        return true;
+    }
+    if (have != g_changes - g_colours) { vga_picture(&p); have = g_changes - g_colours; }
     if (p.w != 320 || p.h != 200) return false;
     for (y = 0; y < 200; y++) if (memcmp(p.pix[y], pix + y * 320, 320)) return false;
     return true;
 }
+bool vga_shows(const uint8_t *pix)
+{
+    NOW_BEGIN(NOW_SHOWS);
+    { const bool r = vga_shows_(pix); NOW_END(); return r; }
+}
 uint32_t vga_read(uint32_t a, int w) { uint32_t v = 0; int i; for (i = 0; i < w; i++) v |= (uint32_t)read8(a + (uint32_t)i) << 8 * i; return v; }
-void vga_write(uint32_t a, int w, uint32_t v) { int i; for (i = 0; i < w; i++) write8(a + (uint32_t)i, (uint8_t)(v >> 8 * i)); }
+static bool vga_copy_(uint32_t a, const uint8_t *from, uint32_t n)
+{
+    g_changes++;
+    uint32_t o = a - 0xA0000u, i;
+    const uint8_t mask = g_seq[2] & 15;
+    int p;
+    if ((g_gc[6] >> 2 & 3) != 1 || o + n > 0x10000u || !(g_seq[4] & 4)) return false;
+    if (g_seq[4] & 8) {                                     /* 256 colours, a byte a pixel */
+        if (mask != 15) return false;
+        memcpy(g_vram + o, from, n);
+        return true;
+    }
+    if ((g_gc[5] & 3) || (g_gc[3] & 0x1f) || (g_gc[1] & 15) || g_gc[8] != 0xff) return false;
+    for (p = 0; p < 4; p++) if (mask >> p & 1) for (i = 0; i < n; i++) PLANE(p, o + i) = from[i];
+    return true;
+}
+bool vga_copy(uint32_t a, const uint8_t *from, uint32_t n)
+{
+    NOW_BEGIN(NOW_COPY);
+    { const bool r = vga_copy_(a, from, n); NOW_END(); return r; }
+}
+void vga_write(uint32_t a, int w, uint32_t v)
+{
+    int i;
+    g_changes++;
+    const uint32_t o = a - 0xA0000u;
+    if ((g_gc[6] >> 2 & 3) == 1 && o + (uint32_t)w <= 0x10000u && (g_seq[4] & 4)) {      /* what the games do */
+        const uint8_t mask = g_seq[2] & 15;
+        if (g_seq[4] & 8) {
+            if (mask == 15) { if (w == 1) g_vram[o] = (uint8_t)v; else if (w == 2) { const uint16_t h = (uint16_t)v; memcpy(g_vram + o, &h, 2); } else memcpy(g_vram + o, &v, 4); return; }
+        } else if (!(g_gc[5] & 3) && !(g_gc[3] & 0x1f) && !(g_gc[1] & 15) && g_gc[8] == 0xff) {
+            int p;
+            for (i = 0; i < w; i++) for (p = 0; p < 4; p++) if (mask >> p & 1) PLANE(p, o + (uint32_t)i) = (uint8_t)(v >> 8 * i);
+            return;
+        }
+    }
+     for (i = 0; i < w; i++) write8(a + (uint32_t)i, (uint8_t)(v >> 8 * i));
+}
 
 void vga_bios(void)
 {
+    g_changes++;
     int i, n;
     uint32_t a;
     switch (H(AX)) {

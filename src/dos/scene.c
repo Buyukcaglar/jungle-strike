@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 /* scene.c - see scene.h. */
 #include "scene.h"
+#include "rec.h"
 #include "view.h"
+#include "par.h"
 #include <stdlib.h>
 
 #define G scene_game
@@ -22,9 +24,11 @@ static int cached;
 static void flush(void)
 {
     int i;
+    par_lock(LOCK_DRAW);
     for (i = 0; cache && i < HASH; i++) { free(cache[i].part.pix); free(cache[i].part.shade); cache[i].part = (ScenePart){ 0 }; cache[i].key = 0; }
     cached = 0;
     flushes++;
+    par_unlock(LOCK_DRAW);
 }
 
 static void window(int w, int h, uint16_t pitch)
@@ -121,6 +125,58 @@ static void on_emit(int which)
     owner[owners++].obj = X(SI);
 }
 
+/* Every scene keeps its map from the time before, some ticks ago, and draws only the tiles that are other ones now or have
+ * another picture. The piece moves about in a larger one, so that nothing is copied: memory is what the PS Vita is slow at. */
+static void scene_tiles_(Scene *s, const SceneTiles *t)
+{
+    static uint8_t sheet[0x10000];
+    static uint32_t changed[1024], tick = 1;                /* when 64 bytes of the sheet were last found to be new ones */
+    static uint32_t from;
+    const int z = t->size, x0 = s->x / z, y0 = s->y / z, n = (s->x + s->w - 1) / z - x0 + 1, m = (s->y + s->h - 1) / z - y0 + 1;
+    const int cols = SCENE_W / z, rows = SCENE_H / z, cells = z * z / 64;
+    uint16_t row[SCENE_W / 8];
+    bool keep = s->drawn && s->sheet == t->sheet && from == t->sheet;
+    int x, y, i;
+    if (!s->ids && !(s->ids = malloc((SCENE_W / 8) * (SCENE_H / 8) * sizeof *s->ids))) return;
+    tick++;
+    for (i = 0; i < 1024; i++) {
+        const uint32_t a = t->sheet + (uint32_t)i * 64;
+        const uint8_t *p = a >> 14 < PAGES ? x86_page[a >> 14] : 0;
+        uint8_t over[64];
+        if (p && (a & 0x3fff) <= 0x4000 - 64) p += a & 0x3fff; else { rd_block(over, a, 64); p = over; }
+        if (memcmp(p, sheet + i * 64, 64)) { memcpy(sheet + i * 64, p, 64); changed[i] = tick; }
+    }
+    if (!keep || x0 < s->ox || y0 < s->oy || x0 + n > s->ox + cols || y0 + m > s->oy + rows) {     /* it left the larger piece */
+        keep = false;
+        s->ox = x0 - (cols - n) / 2;
+        s->oy = y0 - (rows - m) / 2;
+    }
+    for (y = y0; y < y0 + m; y++) {
+        uint16_t *id = s->ids + (y - s->oy) * cols + x0 - s->ox;
+        uint8_t *to = s->mem + (y - s->oy) * z * SCENE_W + (x0 - s->ox) * z;
+        const bool had = keep && y >= s->ty && y < s->ty + s->tm;
+        t->ids(x0, y, n, row);
+        for (x = 0; x < n; x++, to += z) {
+            const uint32_t at_ = t->first(row[x]) & 0xffff;
+            if (had && id[x] == row[x] && x0 + x >= s->tx && x0 + x < s->tx + s->tn) {
+                bool same = true;
+                for (i = 0; i < cells; i++) same &= changed[((at_ >> 6) + (uint32_t)i) & 1023] <= s->drawn;
+                if (same) continue;
+            }
+            id[x] = row[x];
+            t->draw(to, sheet + at_, row[x]);
+        }
+    }
+    s->tx = x0; s->ty = y0; s->tn = n; s->tm = m; s->drawn = tick; s->sheet = from = t->sheet;
+    s->map = s->mem + (s->y - s->oy * z) * SCENE_W + s->x - s->ox * z;
+}
+void scene_tiles(Scene *s, const SceneTiles *t)
+{
+    NOW_BEGIN(NOW_TILES);
+    scene_tiles_(s, t);
+    NOW_END();
+}
+
 bool scene_take(Scene *s, int x, int y, int w, int h)
 {
     static struct { uint16_t ax, bx, cx, dx, bp; uint32_t obj; } q[SCENE_THINGS];
@@ -129,10 +185,10 @@ bool scene_take(Scene *s, int x, int y, int w, int h)
     uint32_t t;
     bool ok = false;
     s->valid = false;
-    if (w > SCENE_W || h > SCENE_H) return false;
+    if (w > SCENE_W - 32 || h > SCENE_H - 32) return false;        /* and whole tiles around it */
     if (!cache) cache = calloc(HASH, sizeof *cache);
-    if (!s->map) { s->map = malloc(SCENE_W * SCENE_H); s->thing = malloc(SCENE_THINGS * sizeof *s->thing); }
-    if (!cache || !s->map || !s->thing) return false;
+    if (!s->mem) { s->map = s->mem = malloc(SCENE_W * SCENE_H); s->thing = malloc(SCENE_THINGS * sizeof *s->thing); }
+    if (!cache || !s->mem || !s->thing) return false;
     if (cached > HASH / 2) flush();
     s->x = x; s->y = y; s->w = w; s->h = h; s->flush = flushes; s->things = 0;
     pc_borrow();
@@ -179,6 +235,7 @@ bool scene_take(Scene *s, int x, int y, int w, int h)
         q[n].obj = i < 0 ? 0 : (uint32_t)owner[i].obj << 16 | (uint32_t)(n - owner[i].from);
     }
     G.map(&G, s);                           /* only now: it maps other memory over the things */
+    rec_now = NOW_PARTS;
     for (i = 0; i < n; i++) {
         const ScenePart *p = part(q[i].bp, q[i].cx, q[i].dx);
         SceneThing *o = &s->thing[s->things];
@@ -268,29 +325,57 @@ static void enlarge(const uint8_t *from, int k, int skip, int w, uint8_t *to)
     while (x < w) { for (; f < k && x < w; f++) to[x++] = *from; f = 0; from++; }
 }
 
-void scene_draw(const Scene *s, double t, int k, int ox, int oy, int w, int h, uint32_t *out, int pitch)
+typedef struct { const Scene *s; const Spot *spot; int n, k, ox, oy, w, h; ViewPixel *out; int pitch; } Drawing;
+static void draw_part(void *what, int part_, int parts)
 {
-    static Spot spot[SCENE_THINGS];
-    static uint8_t wide[8192], row[8192];
-    const int n = s->flush == flushes ? spots(s, t, k, ox, oy, w, h, spot) : 0;
+    const Drawing *d = what;
+    const Scene *s = d->s;
+    const int k = d->k, ox = d->ox, oy = d->oy, w = d->w, n = d->n, to = d->h * (part_ + 1) / parts;
+    uint8_t wide[VIEW_MAX_W + 8], row[VIEW_MAX_W + 8];
     int x, y, last = -1;
-    for (y = 0; y < h; y++) {
+    for (y = d->h * part_ / parts; y < to; y++) {
+        ViewPixel *out = d->out + y * d->pitch;
         const int my = (y + oy) / k;
         if (my != last) enlarge(s->map + (my - s->y) * SCENE_W + ox / k - s->x, k, ox % k, w, wide);
         last = my;
-        line(spot, n, k, ox, w, y + oy, wide, row);
-        for (x = 0; x < w; x++) out[y * pitch + x] = s->rgb[row[x]];
+        line(d->spot, n, k, ox, w, y + oy, wide, row);
+#ifdef VIEW_INDEXED
+        (void)x;
+        memcpy(out, row, (size_t)w);
+#else
+        for (x = 0; x < w; x++) out[x] = s->rgb[row[x]];
+#endif
     }
 }
 
+void scene_draw(const Scene *s, double t, int k, int ox, int oy, int w, int h, ViewPixel *out, int pitch)
+{
+    static Spot spot[SCENE_THINGS];
+    Drawing d = {s, spot, s->flush == flushes ? spots(s, t, k, ox, oy, w, h, spot) : 0, k, ox, oy, w, h, out, pitch};
+#ifdef VIEW_INDEXED
+    memcpy(view_colors, s->rgb, sizeof view_colors);
+#endif
+    par_run(draw_part, &d);
+}
+
+unsigned scene_overlay_no;
 const uint32_t *scene_overlay(const Scene *s)
 {
-    static uint32_t px[200][320];
+    static uint32_t px[2][200][320], rgb[256];
+    static bool full[2][200];                               /* lines that are not clear; few are */
+    static unsigned no, now_;
     int x, y;
     if (!s->has_over) return NULL;
-    for (y = 0; y < 200; y++) for (x = 0; x < 320; x++)
-        px[y][x] = !s->over_how[y][x] ? 0 : s->over_how[y][x] == 1 ? s->rgb[s->over[y][x]] : 0xa0000000;
-    return px[0];
+    if (no == s->over_no && !memcmp(rgb, s->rgb, sizeof rgb)) return px[now_][0];
+    no = s->over_no; memcpy(rgb, s->rgb, sizeof rgb); scene_overlay_no++;
+    now_ ^= 1;                                              /* the last one stays as it is: it may be on its way to the screen */
+    for (y = 0; y < 200; y++) {
+        uint32_t *to = px[now_][y];
+        if (s->over_row[y]) for (x = 0; x < 320; x++) to[x] = !s->over_how[y][x] ? 0 : s->over_how[y][x] == 1 ? rgb[s->over[y][x]] : 0xa0000000;
+        else if (full[now_][y]) memset(to, 0, sizeof px[0][0]);
+        full[now_][y] = s->over_row[y];
+    }
+    return px[now_][0];
 }
 
 int scene_differs(const Scene *s)
@@ -325,8 +410,10 @@ static void texts(Scene *s)                 /* what the game draws after the wor
     static uint8_t first[320 * 200], list[0x8000];
     const uint32_t n = scene_word(G.queue_n);
     int i, r;
+    static unsigned count;
     s->has_over = false;
-    memset(s->over_how, 0, sizeof s->over_how);
+    s->over_no = ++count;
+    memset(s->over_how, 0, sizeof s->over_how); memset(s->over_row, 0, sizeof s->over_row);
     if (scene_word(G.queue_seg) != scene_word(G.free_seg) || n <= world_n || n - world_n > 0x7000) return;
     for (i = 0; i < (int)(n - world_n); i++) list[i] = (uint8_t)rd((scene_word(G.queue_seg) << 4) + world_n + (uint32_t)i, 1);
     pc_borrow();
@@ -341,7 +428,7 @@ static void texts(Scene *s)                 /* what the game draws after the wor
     }
     if (r == 2) for (i = 0; i < 320 * 200; i++) {
         (&s->over[0][0])[i] = first[i];
-        if (((&s->over_how[0][0])[i] = how(first[i], pc_scratch[i], 0, 0x55))) s->has_over = true;
+        if (((&s->over_how[0][0])[i] = how(first[i], pc_scratch[i], 0, 0x55))) s->has_over = s->over_row[i / 320] = true;
     }
     pc_return();
 }
@@ -376,6 +463,13 @@ static void on_hook(int which)
         break;
     }
 }
+
+#ifdef __vita__                             /* for its log: how long the scene takes of the game's time */
+uint64_t vita_us(void);
+void vita_count(int what, uint64_t us);
+static void hook_timed(int which) { const uint64_t t = vita_us(); on_hook(which); if (which == AT_LIST || which == AT_REPLAY) vita_count(3, vita_us() - t); }
+#define on_hook hook_timed
+#endif
 
 static void on_picture(void)                /* a vertical blank: is one of the waiting ticks on the screen? */
 {
