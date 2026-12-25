@@ -127,7 +127,7 @@ const char *mach_start(const char *path, const char *base)
 }
 
 /* the game's choice of a Roland synthesizer, in its options: which one plays, or why it cannot */
-static void tell(const char *text, double seconds)      /* the lock only now: drawing holds it for a third of the time */
+static void show_text(const char *text, double seconds)      /* the lock only now: drawing holds it for a third of the time */
 {
     par_lock(LOCK_DRAW);
     note_show(text, seconds);
@@ -141,10 +141,10 @@ static void music(void)
     if (missing) {
         snprintf(t, sizeof t, "%s\nPut them into the folder \"roms\" beside this program.", missing == SYNTH_MT32 ? "MT-32: no ROMs" :
                  mach_canvas == CANVAS_ROMS ? "Sound Canvas: no complete set of ROMs" : "Sound Canvas: no complete set of ROMs, no SoundFont");
-        tell(t, 5);
+        show_text(t, 5);
     } else if (now != was && now) {
         snprintf(t, sizeof t, "Music: %s", synth_name(now));
-        tell(t, 3);
+        show_text(t, 3);
     }
     was = now;
 }
