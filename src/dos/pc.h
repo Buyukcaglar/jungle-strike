@@ -2,6 +2,7 @@
  * The PC around the 386: DOS, BIOS, EMS, interrupts, timer, keyboard, VGA, sound.  Everything runs on virtual time
  * (instructions), so a run with the same input is the same to the last bit. */
 #pragma once
+#include "state.h"
 #include "x86.h"
 #include <stddef.h>
 
@@ -27,6 +28,8 @@ extern int pc_verbose;
 extern bool (*pc_film)(const char *args);   /* the game starts PLAYGDV.EXE with these arguments; false: cannot */
 void pc_key(int scancode, bool down);       /* set 1; 0xe000 | code for the extended keys */
 void pc_log(const char *fmt, ...);
+enum { PC_LAYOUT = 1 };                     /* of pc_state; another number when any part of it changes */
+void pc_state(State *s);                    /* between two frames: saves or loads all of the machine (state.h) */
 uint32_t pc_hash(void);                     /* of registers and memory */
 void pc_irq(int n);                         /* an interrupt request, 0 to 7 */
 uint64_t pc_quiet(void);                    /* until then no interrupt comes and no blank begins, if the game changes nothing */
@@ -49,10 +52,12 @@ int file_read(int h, void *to, int n);
 int file_write(int h, const void *from, int n);
 long file_seek(int h, long pos, int whence);
 bool file_delete(const char *dos_name);
+void files_state(State *s);                 /* which are open, and where in them */
 uint8_t *file_load(const char *dos_name, size_t *size);         /* malloc'ed */
 
 /* vga.c */
 void vga_init(void);
+void vga_state(State *s);
 void vga_mode(int mode);
 uint32_t vga_in(int port);
 void vga_out(int port, uint8_t v);
@@ -69,6 +74,7 @@ uint64_t vga_frame(void);                   /* how long a picture lasts, in inst
 
 /* sound.c */
 void snd_init(int rate);
+void snd_state(State *s);
 void snd_out(int port, uint8_t v);
 uint8_t snd_in(int port);
 uint64_t snd_quiet(void);                   /* until then the sound card asks for no interrupt */

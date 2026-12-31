@@ -27,5 +27,9 @@ enum {
 #define APART_BY 0
 
 void scene_frame(void) {}
+void scene_reach(int x, int y, int w, int h) { (void)x; (void)y; (void)w; (void)h; }
+const uint32_t scene_hooks[2] = {1, 1};
+void scene_hook(uint32_t pc) { (void)pc; }
+void scene_state(State *s) { (void)s; }
 
 #include "scene_strike.h"

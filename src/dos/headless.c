@@ -5,6 +5,7 @@
  *                 [--interp] [--misses FILE] [--args TEXT] [--save DIR] [--dump FRAME:FILE] [-v]
  *                 [--tour FROM:SPEED:ROW[:FIRST]: takes the helicopter over the whole map, line by line (tour.h)]
  *                 [--poke FRAME:ADDR:BYTE: hex address in the image and value, up to 16 times]
+ *                 [--state FRAME:FILE: a quicksave after this frame] [--load FRAME:FILE: loads one, the frames count on from where it was made]
  *                 [--roms DIR] [--canvas 0|1|2] [--midi FILE: both synthesizers are there, silent; the game's MIDI goes to FILE] */
 #include "dat.h"
 #include "pc.h"
@@ -109,7 +110,8 @@ int main(int argc, char **argv)
     const char *dir = NULL, *shots = NULL, *wav = NULL, *misses = NULL, *args = "", *save = "build/dos/save", *keep = NULL, *dump = NULL;
     unsigned frames = 600, every = 100, hash = 0, dump_at = 0, f, total = 0, c_from = 0, c_to = 0;
     int i, nin = 0, npoke = 0;
-    unsigned t_from = 0;
+    unsigned t_from = 0, state_at = 0, load_at = 0;
+    const char *state = NULL, *load = NULL;
     struct { unsigned at, a, v; } poke[16];
     bool view = false;
     char name[64], *t;
@@ -133,6 +135,8 @@ int main(int argc, char **argv)
             else if (!strcmp(a, "--misses")) misses = v;
             else if (!strcmp(a, "--args")) args = v;
             else if (!strcmp(a, "--save")) keep = save = v;
+            else if (!strcmp(a, "--state")) { state_at = (unsigned)atoi(v); state = strchr(v, ':') + 1; }
+            else if (!strcmp(a, "--load")) { load_at = (unsigned)atoi(v); load = strchr(v, ':') + 1; }
             else if (!strcmp(a, "--roms")) synth_find(v, 48000);
             else if (!strcmp(a, "--canvas")) synth_canvas(atoi(v));
             else if (!strcmp(a, "--midi")) synth_record(v);
@@ -183,6 +187,17 @@ int main(int argc, char **argv)
         while ((n = snd_take(&s[0][0], 8192)) > 0) { if (w) fwrite(s, 4, (size_t)n, w); total += (unsigned)n; }
         if (shots && f % every == 0) { char p[600]; snprintf(p, sizeof p, "%s/%06u.ppm", shots, f); if (!view || !view_shot(p, 1)) shot(p); }
         if (hash && f % hash == 0) printf("%u %08x\n", f, pc_hash());
+        if (state && f == state_at) {
+            const char *wrong = state_save(state, game_dos, PC_LAYOUT, pc_state);
+            if (wrong) { fprintf(stderr, "state: %s\n", wrong); return 1; }
+        }
+        if (load && f == load_at) {
+            const char *wrong = state_load(load, game_dos, PC_LAYOUT, pc_state);
+            if (wrong) { fprintf(stderr, "state: %s\n", wrong); return 1; }
+            if (view) scene_forget();
+            load = NULL;
+            f = pc_frame_no;
+        }
         if (dump && f == dump_at) { FILE *o = fopen(dump, "wb"); if (o) { fwrite(pc_mem, 1, 1 << 20, o); fclose(o); } }
     }
     sample_end();

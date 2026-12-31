@@ -6,6 +6,7 @@
 #define DOS_SYNTH_H
 #include <stdbool.h>
 #include <stdint.h>
+#include "state.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -22,6 +23,7 @@ bool synth_use(int kind);                    /* the MIDI goes to KIND from now o
 int synth_used(void);
 void synth_byte(uint8_t b);                  /* a MIDI byte, now: after what synth_render made */
 void synth_render(int16_t *lr, int frames);  /* the next FRAMES stereo frames; silence without a synthesizer */
+void synth_state(State *s);                  /* which one plays, and what was set on it; notes held are not kept */
 void synth_record(const char *path);         /* a test: both are "there", a beep while notes sound; the bytes go to PATH */
 
 #ifdef __cplusplus

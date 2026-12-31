@@ -262,11 +262,11 @@ static uint16_t free_from(void) { int i; uint16_t t = 0; for (i = 0; i < mcbs; i
  * pictures of its logo film and sets the film's colours; the black must come first, at the vertical blank between.
  * The game waits on its "int 21h", with its own interrupt flag, as in DOS. */
 #define READ_RATE 2000000u                  /* bytes a second */
+static uint64_t until;
+static uint32_t sp;
+static bool waiting;
 static bool reading(uint32_t n)
 {
-    static uint64_t until;
-    static uint32_t sp;
-    static bool waiting;
     if (rd(LIN(CS, (uint16_t)(C.ip - 2)), 2) != 0x21cd) return false;
     if (waiting && sp != LIN(SS, X(SP))) return false;          /* a read in an interrupt, while another waits: at once */
     if (!waiting) { waiting = true; sp = LIN(SS, X(SP)); until = C.now + (uint64_t)n * PC_HZ / READ_RATE; }
@@ -529,6 +529,25 @@ bool pc_frame(void)
     if (pc_on_picture && !ended) pc_on_picture();
     pc_frame_no++;
     return !ended;
+}
+void pc_state(State *s)
+{
+    int i;
+    STATE(s, C); STATE(s, pc_frame_no); STATE(s, irr); STATE(s, isr); STATE(s, imr); STATE(s, imr2);
+    STATE(s, pit); STATE(s, irq0); STATE(s, port61); STATE(s, blank);
+    STATE(s, keys); STATE(s, port60); STATE(s, k_in); STATE(s, k_out); STATE(s, k_next);
+    STATE(s, bios_keys); STATE(s, b_in); STATE(s, b_out); STATE(s, shifts);
+    STATE(s, dta); STATE(s, mcb); STATE(s, mcbs); STATE(s, until); STATE(s, sp); STATE(s, waiting);
+    state_mem(s, pc_mem, sizeof pc_mem);
+    STATE(s, ems_of); STATE(s, ems_map);
+    state_mem(s, ems, (size_t)EMS_PAGES << 14);
+    files_state(s);
+    vga_state(s);
+    snd_state(s);
+    if (state_saving(s)) return;
+    for (i = 0; i < 4; i++) ems_set(i, ems_map[i] < EMS_PAGES ? ems_map[i] : -1);
+    memset(x86_dirty, DIRTY, sizeof x86_dirty);
+    x86_ints++;                             /* rec.c compares the rounds of waiting loops */
 }
 uint32_t pc_hash(void)
 {

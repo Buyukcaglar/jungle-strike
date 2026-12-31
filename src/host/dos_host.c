@@ -150,11 +150,25 @@ static void music(void)
 }
 
 bool mach_slows(void) { return false; }
+int mach_mechs(void) { return 0; }
+static bool skip, film_key;                                 /* a key that ends the film is down; any was */
+static void parts(State *s) { pc_state(s); STATE(s, held); }
+const char *mach_save(const char *path) { return state_save(path, game_dos, PC_LAYOUT, parts); }
+const char *mach_load(const char *path)
+{
+    const char *wrong = state_load(path, game_dos, PC_LAYOUT, parts);
+    if (wrong) return wrong;
+    if (film_on()) film_stop();
+    skip = film_key = false;
+    memset(sent, 0, sizeof sent);                           /* what the game thinks is held goes up with the next frame */
+    scene_forget();
+    return NULL;
+}
+
 double mach_hz(void) { return (double)PC_HZ / (double)vga_frame(); }
 
 bool mach_frame(uint16_t p0, uint16_t p1)
 {
-    static bool skip;
     size_t i;
     (void)p1;
     for (i = 0; i < SDL_arraysize(action); i++) {
@@ -163,16 +177,15 @@ bool mach_frame(uint16_t p0, uint16_t p1)
         else if (!sent[i]) sent[i] = action[i].entry < 0 ? action[i].key : table ? pc_mem[table + (uint32_t)action[i].entry] : usual[action[i].entry];
     }
     if (film_on()) {                                        /* the game waits; a key that goes down ends the film */
-        static bool was;
         bool any = false;
         for (i = 0; i < 256; i++) any |= raw[i];
         for (i = 0; i < SDL_arraysize(sent); i++) any |= sent[i] != 0;
-        if (any && !was) skip = true;
-        was = any;
+        if (any && !film_key) skip = true;
+        film_key = any;
         pc_frame_no++;
         film_step(1 / mach_hz(), (int)mach.rate);
         if (skip && !any) { film_stop(); skip = false; }    /* when it is up again, so that the game does not see it */
-        if (!film_on()) skip = was = false;
+        if (!film_on()) skip = film_key = false;
         return true;
     }
     set();

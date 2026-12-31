@@ -624,6 +624,26 @@ static int16_t fm_ring[KEEP];
 static uint32_t fm_told;
 static sem_t fm_work;
 bool snd_wait;
+static pthread_mutex_t fm_busy = PTHREAD_MUTEX_INITIALIZER;    /* held while frames are made */
+static void fm_writes(uint32_t f)           /* those that come before this frame */
+{
+    uint32_t w = atomic_load_explicit(&w_out, memory_order_relaxed);
+    while (w != atomic_load_explicit(&w_in, memory_order_acquire) && (int32_t)(writes[w % WRITES].at - f) <= 0) {
+        opl_write(writes[w % WRITES].r, writes[w % WRITES].v);
+        atomic_store_explicit(&w_out, ++w, memory_order_release);
+    }
+}
+static void fm_play(void)                   /* the frames up to fm_goal */
+{
+    const uint32_t to = atomic_load_explicit(&fm_goal, memory_order_acquire);
+    uint32_t f;
+    for (f = atomic_load_explicit(&fm_done, memory_order_relaxed); f != to; f++) {
+        fm_writes(f);
+        fm_ring[f % KEEP] = (int16_t)opl_frame();
+        if (!(f & 63)) atomic_store_explicit(&fm_done, f, memory_order_release);
+    }
+    atomic_store_explicit(&fm_done, to, memory_order_release);
+}
 static void *fm_thread(void *arg)
 {
     (void)arg;
@@ -632,19 +652,10 @@ static void *fm_thread(void *arg)
     sceKernelChangeThreadPriority(sceKernelGetThreadId(), 0x10000100 - 31);       /* before the drawing there */
 #endif
     for (;;) {
-        uint32_t to, f;
         sem_wait(&fm_work);
-        to = atomic_load_explicit(&fm_goal, memory_order_acquire);
-        for (f = atomic_load_explicit(&fm_done, memory_order_relaxed); f != to; f++) {
-            uint32_t w = atomic_load_explicit(&w_out, memory_order_relaxed);
-            while (w != atomic_load_explicit(&w_in, memory_order_acquire) && (int32_t)(writes[w % WRITES].at - f) <= 0) {
-                opl_write(writes[w % WRITES].r, writes[w % WRITES].v);
-                atomic_store_explicit(&w_out, ++w, memory_order_release);
-            }
-            fm_ring[f % KEEP] = (int16_t)opl_frame();
-            if (!(f & 63)) atomic_store_explicit(&fm_done, f, memory_order_release);
-        }
-        atomic_store_explicit(&fm_done, to, memory_order_release);
+        pthread_mutex_lock(&fm_busy);
+        fm_play();
+        pthread_mutex_unlock(&fm_busy);
     }
     return NULL;
 }
@@ -776,6 +787,26 @@ void snd_init(int rate)
     if (!rate_) { pthread_t t; rate_ = rate; sem_init(&fm_work, 0, 0); pthread_create(&t, NULL, fm_thread, NULL); }
 #endif
     rate_ = rate; made = sample_at = 0; head = tail = 0; sp_step = 0;
+}
+/* What the player has not heard yet of the state before is dropped. */
+void snd_state(State *s)
+{
+#ifdef SOUND_THREAD
+    pthread_mutex_lock(&fm_busy);           /* the thread has nothing to do then: this side does the rest */
+    atomic_store(&fm_goal, fm_told = (uint32_t)made);
+    fm_play();
+    fm_writes((uint32_t)made);
+#endif
+    STATE(s, g_dma); STATE(s, g_dma_ff); STATE(s, g_sb); STATE(s, g_opl); STATE(s, g_mpu);
+    STATE(s, made); STATE(s, sample_at); STATE(s, sp_step); STATE(s, sp_pos);
+    if (!state_saving(s)) head = tail = 0;
+#ifdef SOUND_THREAD
+    fm_told = (uint32_t)made;
+    atomic_store(&fm_goal, fm_told);
+    atomic_store(&fm_done, fm_told);
+    pthread_mutex_unlock(&fm_busy);
+#endif
+    synth_state(s);
 }
 uint64_t snd_quiet(void)
 {

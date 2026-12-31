@@ -496,3 +496,14 @@ void scene_start(void)
     in = out = 0;
     now = NULL;
 }
+
+void scene_forget(void)
+{
+    view_lost();
+    flush();
+    in = out = 0;
+    now = NULL;
+    owners = 0;
+    missing = 0;
+    last_tick = pc_frame_no;
+}

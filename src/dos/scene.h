@@ -91,6 +91,7 @@ typedef struct SceneTiles {
 } SceneTiles;
 void scene_tiles(Scene *s, const SceneTiles *t);
 void scene_start(void);                  /* from now on every tick is taken (view.c) */
+void scene_forget(void);                 /* the machine is in another state now: nothing of the one before is left */
 bool scene_take(Scene *s, int x, int y, int w, int h);
 void scene_link(Scene *s, const Scene *prev);
 void scene_colors(Scene *s);

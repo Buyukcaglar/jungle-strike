@@ -13,7 +13,7 @@ static int cd_sector, cd_skip;
 typedef struct { char name[16]; uint32_t at, size; } CdFile;
 static CdFile cdf[512];
 static int cdn;
-static struct { FILE *f; long start, size, pos; bool used, writes; } fh[32];
+static struct { FILE *f; long start, size, pos; bool used, writes; char name[16]; } fh[32];
 
 static bool cd_read(uint32_t pos, void *to, uint32_t n)      /* pos: bytes of data from the disc's start */
 {
@@ -95,14 +95,12 @@ static bool sane(const char *n)
     for (; *n; n++) if ((uint8_t)*n <= ' ' || strchr("\"*/:<>?\\|", *n)) return false;
     return true;
 }
-int file_open(const char *name, int mode, bool create)
+static int open_as(int h, const char *n, int mode, bool create)
 {
     char p[1100];
-    int h;
-    const char *n = base(name);
-    for (h = 5; h < 32 && fh[h].used; h++) { }
     if (h == 32 || !sane(n)) return -1;
     memset(&fh[h], 0, sizeof fh[h]);
+    snprintf(fh[h].name, sizeof fh[h].name, "%s", n);
     snprintf(p, sizeof p, "%s/%s", save, n);
     fh[h].f = fopen(p, create ? "w+b" : mode ? "r+b" : "rb");
     fh[h].writes = create || mode;
@@ -117,6 +115,12 @@ int file_open(const char *name, int mode, bool create)
     }
     fh[h].used = true;
     return h;
+}
+int file_open(const char *name, int mode, bool create)
+{
+    int h;
+    for (h = 5; h < 32 && fh[h].used; h++) { }
+    return open_as(h, base(name), mode, create);
 }
 static bool ok(int h) { return h >= 5 && h < 32 && fh[h].used; }
 void file_close(int h) { if (ok(h)) { if (fh[h].f) fclose(fh[h].f); fh[h].used = false; } }
@@ -155,6 +159,21 @@ bool file_delete(const char *name)
     if (!sane(base(name))) return false;
     snprintf(p, sizeof p, "%s/%s", save, base(name));          /* only what the game wrote itself */
     return !remove(p);
+}
+void files_state(State *s)
+{
+    int h;
+    for (h = 5; h < 32; h++) {
+        bool used = fh[h].used, writes = fh[h].writes;
+        int32_t pos = (int32_t)fh[h].pos;
+        char name[16];
+        memcpy(name, fh[h].name, sizeof name);
+        STATE(s, used);
+        if (used) { STATE(s, writes); STATE(s, pos); STATE(s, name); }
+        if (state_saving(s)) continue;
+        file_close(h);
+        if (used && open_as(h, name, writes, false) == h) fh[h].pos = pos;
+    }
 }
 uint8_t *file_load(const char *name, size_t *size)
 {

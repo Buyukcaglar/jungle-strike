@@ -555,3 +555,12 @@ void vga_bios(void)
     default: pc_log("int 10h ax=%04x", X(AX));
     }
 }
+
+void vga_state(State *s)
+{
+    state_mem(s, g_vram, sizeof g_vram);
+    STATE(s, g_latch); STATE(s, g_seq); STATE(s, g_seq_idx); STATE(s, g_gc); STATE(s, g_gc_idx); STATE(s, g_crtc); STATE(s, g_crtc_idx);
+    STATE(s, g_attr); STATE(s, g_attr_idx); STATE(s, g_attr_flip); STATE(s, g_dac); STATE(s, g_dac_widx); STATE(s, g_dac_ridx);
+    STATE(s, g_dac_comp); STATE(s, g_dac_rcomp); STATE(s, g_pel_mask); STATE(s, g_misc); STATE(s, g_mode); STATE(s, g_start); STATE(s, frame_at);
+    g_changes++;
+}

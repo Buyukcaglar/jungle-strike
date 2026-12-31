@@ -319,6 +319,80 @@ void engine_render(int kind, int16_t *lr, int n)
     if (kind == SYNTH_MT32) mt32.render(lr, n); else if (kind == SYNTH_SC55) sc55.render(lr, n); else if (kind == SYNTH_FONT) font.render(lr, n); else toy.render(lr, n);
 }
 
+/* ---- what was set on a synthesizer -----------------------------------------------------------------------
+ * A quicksave cannot hold the inside of a synthesizer. It holds the messages that made it what it is instead: the last
+ * one for each thing that can be set, in the order they came. A load resets it and sends them again. */
+struct Past {
+    typedef std::vector<uint8_t> Bytes;
+    std::vector<std::pair<Bytes, Bytes>> set;               // (what, the message)
+    Bytes part;                                             // of the message that is coming in now, with its status
+    uint8_t param[16][4] = {};                              // controllers 98 to 101: what data entry is for
+
+    void clear() { set.clear(); part.clear(); memset(param, 127, sizeof param); }
+    Past() { clear(); }
+    template <class F> void drop(F f) { set.erase(std::remove_if(set.begin(), set.end(), [&](const auto &e) { return f(e.first); }), set.end()); }
+    void put(const Bytes &what, const Bytes &message)
+    {
+        drop([&](const Bytes &w) { return w == what; });
+        set.emplace_back(what, message);
+    }
+    void system()                                           // F0 41 dev model 12 address(3) data.. sum F7
+    {
+        const Bytes &p = part;
+        const bool roland = p.size() >= 11 && p[1] == 0x41 && p[4] == 0x12;
+        if ((roland && p[3] == 0x16 && p[5] == 0x7f) || (roland && p[3] == 0x42 && p[5] == 0x40 && !p[6] && p[7] == 0x7f) ||
+            (p.size() >= 6 && p[1] == 0x7e && p[3] == 9)) set.clear();                  // it is as new
+        Bytes what = p;
+        if (roland) { what.resize(8); what.push_back((uint8_t)(p.size() & 255)); what.push_back((uint8_t)(p.size() >> 8)); }
+        put(what, p);
+    }
+    void control(uint8_t st, uint8_t n, uint8_t v)
+    {
+        uint8_t *q = param[st & 15];
+        if (n >= 98 && n <= 101) q[n - 98] = v;
+        if (n == 121) drop([&](const Bytes &w) { return (w[0] == st && (w[1] == 1 || w[1] == 11 || (w[1] >= 64 && w[1] < 70))) || w[0] == (0xE0 | (st & 15)); });
+        else if (n == 6 || n == 38)                         // data entry goes with the parameter it is for
+            put({ st, n, q[0], q[1], q[2], q[3] }, { st, 99, q[1], st, 98, q[0], st, 101, q[3], st, 100, q[2], st, n, v });
+        else if (n < 120) put({ st, n }, { st, n, v });
+    }
+    void byte(uint8_t b)
+    {
+        if (b >= 0xF8) return;
+        if (b & 0x80) {
+            if (b == 0xF7 && !part.empty() && part[0] == 0xF0) { part.push_back(b); system(); part.clear(); }
+            else part.assign(1, b);
+            if (b > 0xF0) part.clear();
+            return;
+        }
+        if (part.empty()) return;
+        const uint8_t st = part[0], k = st >> 4;
+        if (part.size() < 4096) part.push_back(b);
+        if (st == 0xF0 || part.size() < (k == 0xC || k == 0xD ? 2u : 3u)) return;
+        if (k == 0xB) control(st, part[1], part[2]);
+        else if (k >= 0xC) put({ st }, part);
+        part.resize(1);                                     // the status stays for the next
+    }
+    static void bytes(State *s, Bytes &b)
+    {
+        uint32_t n = (uint32_t)b.size();
+        STATE(s, n);
+        if (n > 8192) n = 0;
+        b.resize(n);
+        state_io(s, b.data(), n);
+    }
+    void state(State *s)
+    {
+        uint32_t n = (uint32_t)set.size();
+        STATE(s, n);
+        if (n > 65536) n = 0;
+        set.resize(n);
+        for (auto &e : set) { bytes(s, e.first); bytes(s, e.second); }
+        bytes(s, part);
+        STATE(s, param);
+    }
+};
+Past past[3];                                               // by SYNTH_
+
 /* ---- its own thread ------------------------------------------------------------------------------------
  * The game posts each byte with the frame it came at; the thread makes the frames up to where the game is, those
  * bytes at their frames, while the game goes on.  The mix takes them LAG frames late, so that both run at once. */
@@ -356,6 +430,7 @@ struct Worker {
     std::vector<int16_t> ring = std::vector<int16_t>(RING * 2);
     bool stop = false;
     int kind = SYNTH_NONE;
+    uint64_t busy = 0;                                      // until then the messages of a quicksave are on their way
 
     void run()
     {
@@ -401,7 +476,7 @@ struct Worker {
     }
     void start(int k)
     {
-        kind = k; target = done = taken = 0; stop = false; events.clear();
+        kind = k; target = done = taken = busy = 0; stop = false; events.clear();
         std::fill(ring.begin(), ring.end(), 0);
         t.begin([](void *w) { ((Worker *)w)->run(); }, this);
         if (!t.joinable()) stop = true;                     // no thread: silence, not a wait without end
@@ -414,7 +489,17 @@ struct Worker {
         wake.notify_all();
         t.join();
     }
-    void byte(uint8_t b) { std::lock_guard<std::mutex> g(m); events.emplace_back(target, b); }
+    void byte(uint8_t b) { std::lock_guard<std::mutex> g(m); events.emplace_back(std::max(target, busy), b); }
+    // as fast as the cable would be: a Sound Canvas cannot take more
+    void again(const std::vector<uint8_t> &message) 
+    {
+        for (uint8_t b : message) {
+            if (record) std::fprintf(record, "again %02x\n", b);
+            byte(b); 
+            busy = std::max(target, busy) + (unsigned)out_rate / 3125 + 1;
+        }
+    }
+    void rest(unsigned ms) { busy = std::max(target, busy) + (unsigned)out_rate / 1000 * ms; }
     void render(int16_t *lr, int n)
     {
         std::unique_lock<std::mutex> l(m);
@@ -461,6 +546,7 @@ bool synth_use(int kind)
     used = SYNTH_NONE;
     if (!(record ? kind != SYNTH_NONE : kind == SYNTH_MT32 ? mt32.open() : kind == SYNTH_SC55 ? (by_font() ? font.open() : sc55.open()) : false)) return false;
     used = kind;
+    if (kind == SYNTH_SC55 && by_font()) past[kind].clear();             // open made it new
     worker.start(record ? SYNTH_TOY : kind == SYNTH_SC55 && by_font() ? SYNTH_FONT : kind);
     return true;
 }
@@ -468,13 +554,33 @@ int synth_used(void) { return used; }
 void synth_byte(uint8_t b)
 {
     if (record) std::fprintf(record, "%llu %02x\n", frames_made, b);
-    if (used) worker.byte(b);
+    if (used) { past[used].byte(b); worker.byte(b); }
 }
 void synth_render(int16_t *lr, int frames)
 {
     frames_made += (unsigned)frames;
     if (used) worker.render(lr, frames);
     else memset(lr, 0, sizeof *lr * 2 * (size_t)frames);
+}
+
+void synth_state(State *s)
+{
+    int kind = used;
+    Past p;
+    if (state_saving(s)) p = past[used];
+    STATE(s, kind);
+    p.state(s);
+    if (state_saving(s)) return;
+    synth_use(SYNTH_NONE);                                  // what is still to be heard goes, too
+    if (kind != SYNTH_MT32 && kind != SYNTH_SC55) return;
+    if (!synth_use(kind)) return;
+    for (int c = 0; c < 16; c++) worker.again({ (uint8_t)(0xB0 | c), 120, 0, (uint8_t)(0xB0 | c), 123, 0, (uint8_t)(0xB0 | c), 121, 0 });
+    if (kind == SYNTH_MT32) worker.again({ 0xF0, 0x41, 0x10, 0x16, 0x12, 0x7F, 0, 0, 0, 1, 0xF7 });
+    else worker.again({ 0xF0, 0x41, 0x10, 0x42, 0x12, 0x40, 0, 0x7F, 0, 0x41, 0xF7 });
+    worker.rest(60);
+    for (const auto &e : p.set) worker.again(e.second);
+    worker.again(p.part);
+    past[kind] = p;
 }
 
 void synth_record(const char *path) { record = std::fopen(path, "w"); }
